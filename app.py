@@ -1002,6 +1002,1667 @@ def ruta_logs_etapa_1():
         }
     )
 
+import hashlib
+import re
+import sqlite3
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 2: BASE DE DATOS LIGERA SQLITE, NORMALIZACION Y HUELLAS
+# ==============================================================================
+# Modulo de la Etapa 2 del motor C-Pro-Fractal.
+# Esta seccion esta pensada para insertarse ARRIBA del bloque
+# `if __name__ == "__main__":` de `app.py` (sin repetir `if __name__`).
+# Responsabilidades de esta etapa:
+#   1. Inicializar y mantener una base SQLite ligera (con modo WAL y timeout)
+#      dentro de `DATA_DIR` para guardar bloques unicos, esqueletos y variables.
+#   2. Normalizar textos de entrada (limpieza de espacios, Unicode, minusculas
+#      controladas y variantes canonicas) de forma determinista.
+#   3. Generar huellas criptograficas (SHA-256 / BLAKE2b) tanto de texto
+#      canonico como de estructura para detectar repeticiones exactas o base.
+#   4. Registrar y consultar bloques en SQLite con conteo de frecuencia y
+#      metricas de ahorro de reprocesamiento.
+#   5. Exponer rutas HTTP `/etapa-2`, `/etapa-2/normalizar`, `/etapa-2/ingestar`
+#      y `/etapa-2/bloques` integradas con el registro y auditoria de la Etapa 1.
+# ==============================================================================
+
+ETAPA_SEGUNDA: int = 2
+DB_FILE_ETAPA_2: Path = DATA_DIR / "c_pro_fractal_etapa2.sqlite3"
+DB_TIMEOUT_SEGUNDOS: float = 15.0
+MAX_TEXTO_ENTRADA_CHARS: int = 250_000
+MAX_BLOQUES_CONSULTA: int = 200
+DEFAULT_BLOQUES_CONSULTA: int = 25
+
+_LOCK_DB_ETAPA_2 = threading.RLock()
+
+
+@dataclass
+class ResultadoNormalizacion:
+    texto_original: str
+    texto_limpio: str
+    texto_canonico: str
+    longitud_original: int
+    longitud_canonica: int
+    lineas_originales: int
+    lineas_utiles: int
+    huella_exacta: str
+    huella_canonica: str
+    huella_estructura: str
+    tokens_muestra: List[str] = field(default_factory=list)
+
+
+@dataclass
+class RegistroBloqueSQLite:
+    id: int
+    huella_canonica: str
+    huella_exacta: str
+    huella_estructura: str
+    origen: str
+    etiqueta: str
+    texto_canonico: str
+    longitud_chars: int
+    frecuencia_uso: int
+    ahorro_estimado_chars: int
+    creado_utc: str
+    actualizado_utc: str
+
+
+@dataclass
+class ResultadoIngestaEtapa2:
+    estado: str
+    es_repetido_canonico: bool
+    es_repetido_exacto: bool
+    bloque_id: int
+    frecuencia_actual: int
+    ahorro_acumulado_chars: int
+    normalizacion: Dict[str, Any]
+    persistido_en: str
+
+
+# ==============================================================================
+# UTILIDADES DE CONEXION Y ESQUEMA SQLITE (MODO LIGERO + WAL)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa2() -> sqlite3.Connection:
+    """Abre una conexion SQLite configurada para estabilidad y bajo consumo."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_2),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa2(conn: sqlite3.Connection) -> None:
+    """Crea tablas e indices de la Etapa 2 si aun no existen."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bloques_memoria (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            huella_canonica TEXT NOT NULL UNIQUE,
+            huella_exacta TEXT NOT NULL,
+            huella_estructura TEXT NOT NULL,
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'sin_etiqueta',
+            texto_canonico TEXT NOT NULL,
+            longitud_chars INTEGER NOT NULL DEFAULT 0,
+            frecuencia_uso INTEGER NOT NULL DEFAULT 1,
+            ahorro_estimado_chars INTEGER NOT NULL DEFAULT 0,
+            creado_utc TEXT NOT NULL,
+            actualizado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS eventos_ingesta_etapa2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bloque_id INTEGER NOT NULL,
+            huella_canonica TEXT NOT NULL,
+            fue_repetido INTEGER NOT NULL DEFAULT 0,
+            origen TEXT NOT NULL DEFAULT 'general',
+            registrado_utc TEXT NOT NULL,
+            FOREIGN KEY (bloque_id) REFERENCES bloques_memoria(id)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bloques_huella_canonica
+        ON bloques_memoria (huella_canonica);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bloques_huella_estructura
+        ON bloques_memoria (huella_estructura);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_bloques_frecuencia
+        ON bloques_memoria (frecuencia_uso DESC, id DESC);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_eventos_bloque_id
+        ON eventos_ingesta_etapa2 (bloque_id);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_2() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 2 y devuelve su diagnostico."""
+    with _LOCK_DB_ETAPA_2:
+        conn = _abrir_conexion_sqlite_etapa2()
+        try:
+            _crear_esquema_sqlite_etapa2(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_bloques = conn.execute(
+                "SELECT COUNT(*) FROM bloques_memoria;"
+            ).fetchone()[0]
+            total_eventos = conn.execute(
+                "SELECT COUNT(*) FROM eventos_ingesta_etapa2;"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    info = {
+        "etapa": ETAPA_SEGUNDA,
+        "archivo_db": str(DB_FILE_ETAPA_2),
+        "existe_db": DB_FILE_ETAPA_2.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_2.stat().st_size if DB_FILE_ETAPA_2.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_bloques_unicos": int(total_bloques),
+        "total_eventos_ingesta": int(total_eventos),
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_SEGUNDA} SQLite lista en {DB_FILE_ETAPA_2.name} "
+            f"(bloques={info['total_bloques_unicos']}, eventos={info['total_eventos_ingesta']})."
+        ),
+        nivel="INFO",
+        categoria="SQLITE_ETAPA2",
+        metadatos=info,
+    )
+    return info
+
+
+# ==============================================================================
+# NORMALIZACION DETERMINISTA Y GENERACION DE HUELLAS (FINGERPRINTS)
+# ==============================================================================
+
+_RE_ESPACIOS_MULTIPLES = re.compile(r"[ \t\f\v]+")
+_RE_SALTOS_MULTIPLES = re.compile(r"\n{3,}")
+_RE_NUMEROS = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+_RE_PUNTUACION_SUAVE = re.compile(r"[^\w\s\n\-_.:/]+", re.UNICODE)
+
+
+def _sanear_entrada_texto(texto_crudo: Any) -> str:
+    """Convierte cualquier entrada a string seguro y recorta excesos extremos."""
+    if texto_crudo is None:
+        texto = ""
+    elif isinstance(texto_crudo, (dict, list)):
+        try:
+            texto = json.dumps(texto_crudo, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            texto = str(texto_crudo)
+    else:
+        texto = str(texto_crudo)
+
+    texto = texto.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    if len(texto) > MAX_TEXTO_ENTRADA_CHARS:
+        texto = texto[:MAX_TEXTO_ENTRADA_CHARS]
+    return texto
+
+
+def _normalizar_unicode(texto: str) -> str:
+    """Aplica normalizacion Unicode NFC para evitar variantes invisibles."""
+    return unicodedata.normalize("NFC", texto)
+
+
+def limpiar_texto_base(texto_crudo: Any) -> str:
+    """Limpia espacios redundantes y lineas vacias excesivas conservando estructura."""
+    base = _normalizar_unicode(_sanear_entrada_texto(texto_crudo))
+    lineas_limpias: List[str] = []
+    for linea in base.split("\n"):
+        colapsada = _RE_ESPACIOS_MULTIPLES.sub(" ", linea).strip()
+        lineas_limpias.append(colapsada)
+
+    unido = "\n".join(lineas_limpias)
+    unido = _RE_SALTOS_MULTIPLES.sub("\n\n", unido).strip()
+    return unido
+
+
+def construir_texto_canonico(texto_limpio: str) -> str:
+    """Genera una representacion canonica estable para comparacion de repeticiones."""
+    canon = texto_limpio.lower()
+    canon = _RE_PUNTUACION_SUAVE.sub(" ", canon)
+    canon = _RE_ESPACIOS_MULTIPLES.sub(" ", canon)
+    canon = _RE_SALTOS_MULTIPLES.sub("\n", canon)
+    lineas = [ln.strip() for ln in canon.split("\n") if ln.strip()]
+    return "\n".join(lineas)
+
+
+def construir_patron_esqueleto_base(texto_canonico: str) -> str:
+    """Sustituye variables numericas simples por marcador para detectar moldes."""
+    if not texto_canonico:
+        return ""
+    patron = _RE_NUMEROS.sub("<NUM>", texto_canonico)
+    patron = _RE_ESPACIOS_MULTIPLES.sub(" ", patron).strip()
+    return patron
+
+
+def _extraer_tokens_muestra(texto_canonico: str, limite: int = 12) -> List[str]:
+    """Extrae una muestra ordenada de tokens representativos sin duplicar."""
+    if not texto_canonico:
+        return []
+    vistos = set()
+    muestra: List[str] = []
+    for token in texto_canonico.replace("\n", " ").split(" "):
+        t = token.strip()
+        if not t or len(t) < 2:
+            continue
+        if t not in vistos:
+            vistos.add(t)
+            muestra.append(t)
+            if len(muestra) >= limite:
+                break
+    return muestra
+
+
+def analizar_y_normalizar_texto(texto_crudo: Any) -> ResultadoNormalizacion:
+    """Ejecuta normalizacion completa y calcula huellas exactas, canonicas y estructurales."""
+    texto_original = _sanear_entrada_texto(texto_crudo)
+    texto_limpio = limpiar_texto_base(texto_original)
+    texto_canonico = construir_texto_canonico(texto_limpio)
+    patron_estructura = construir_patron_esqueleto_base(texto_canonico)
+
+    lineas_orig = texto_original.split("\n") if texto_original else []
+    lineas_utiles = [ln for ln in texto_canonico.split("\n") if ln.strip()]
+
+    huella_exacta = calcular_sha256_texto(texto_original)
+    huella_canonica = calcular_sha256_texto(texto_canonico)
+    huella_estructura = calcular_sha256_texto(patron_estructura)
+
+    return ResultadoNormalizacion(
+        texto_original=texto_original,
+        texto_limpio=texto_limpio,
+        texto_canonico=texto_canonico,
+        longitud_original=len(texto_original),
+        longitud_canonica=len(texto_canonico),
+        lineas_originales=len(lineas_orig),
+        lineas_utiles=len(lineas_utiles),
+        huella_exacta=huella_exacta,
+        huella_canonica=huella_canonica,
+        huella_estructura=huella_estructura,
+        tokens_muestra=_extraer_tokens_muestra(texto_canonico),
+    )
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSULTA DE BLOQUES EN SQLITE (ETAPA 2)
+# ==============================================================================
+
+def _fila_a_registro_bloque(fila: sqlite3.Row) -> RegistroBloqueSQLite:
+    """Convierte una fila SQLite en un objeto tipado `RegistroBloqueSQLite`."""
+    return RegistroBloqueSQLite(
+        id=int(fila["id"]),
+        huella_canonica=str(fila["huella_canonica"]),
+        huella_exacta=str(fila["huella_exacta"]),
+        huella_estructura=str(fila["huella_estructura"]),
+        origen=str(fila["origen"]),
+        etiqueta=str(fila["etiqueta"]),
+        texto_canonico=str(fila["texto_canonico"]),
+        longitud_chars=int(fila["longitud_chars"]),
+        frecuencia_uso=int(fila["frecuencia_uso"]),
+        ahorro_estimado_chars=int(fila["ahorro_estimado_chars"]),
+        creado_utc=str(fila["creado_utc"]),
+        actualizado_utc=str(fila["actualizado_utc"]),
+    )
+
+
+def ingestar_texto_en_sqlite_etapa_2(
+    texto_crudo: Any,
+    origen: str = "general",
+    etiqueta: str = "sin_etiqueta",
+) -> ResultadoIngestaEtapa2:
+    """Normaliza un texto, detecta repeticiones por huella canonica y actualiza SQLite."""
+    normalizado = analizar_y_normalizar_texto(texto_crudo)
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "sin_etiqueta").strip() or "sin_etiqueta")[:64]
+    ahora_utc = obtener_timestamp_utc()
+    longitud_base = normalizado.longitud_canonica
+
+    with _LOCK_DB_ETAPA_2:
+        conn = _abrir_conexion_sqlite_etapa2()
+        try:
+            _crear_esquema_sqlite_etapa2(conn)
+            existente = conn.execute(
+                """
+                SELECT *
+                FROM bloques_memoria
+                WHERE huella_canonica = ?
+                LIMIT 1;
+                """,
+                (normalizado.huella_canonica,),
+            ).fetchone()
+
+            if existente is not None:
+                es_repetido_exacto = str(existente["huella_exacta"]) == normalizado.huella_exacta
+                nueva_frecuencia = int(existente["frecuencia_uso"]) + 1
+                ahorro_nuevo = int(existente["ahorro_estimado_chars"]) + longitud_base
+                bloque_id = int(existente["id"])
+
+                conn.execute(
+                    """
+                    UPDATE bloques_memoria
+                    SET frecuencia_uso = ?,
+                        ahorro_estimado_chars = ?,
+                        actualizado_utc = ?
+                    WHERE id = ?;
+                    """,
+                    (nueva_frecuencia, ahorro_nuevo, ahora_utc, bloque_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO eventos_ingesta_etapa2 (
+                        bloque_id, huella_canonica, fue_repetido, origen, registrado_utc
+                    ) VALUES (?, ?, 1, ?, ?);
+                    """,
+                    (bloque_id, normalizado.huella_canonica, origen_limpio, ahora_utc),
+                )
+                conn.commit()
+
+                estado_res = "repetido_exacto" if es_repetido_exacto else "repetido_canonico"
+                resultado = ResultadoIngestaEtapa2(
+                    estado=estado_res,
+                    es_repetido_canonico=True,
+                    es_repetido_exacto=es_repetido_exacto,
+                    bloque_id=bloque_id,
+                    frecuencia_actual=nueva_frecuencia,
+                    ahorro_acumulado_chars=ahorro_nuevo,
+                    normalizacion=asdict(normalizado),
+                    persistido_en=str(DB_FILE_ETAPA_2),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO bloques_memoria (
+                        huella_canonica,
+                        huella_exacta,
+                        huella_estructura,
+                        origen,
+                        etiqueta,
+                        texto_canonico,
+                        longitud_chars,
+                        frecuencia_uso,
+                        ahorro_estimado_chars,
+                        creado_utc,
+                        actualizado_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?);
+                    """,
+                    (
+                        normalizado.huella_canonica,
+                        normalizado.huella_exacta,
+                        normalizado.huella_estructura,
+                        origen_limpio,
+                        etiqueta_limpia,
+                        normalizado.texto_canonico,
+                        longitud_base,
+                        ahora_utc,
+                        ahora_utc,
+                    ),
+                )
+                bloque_id = int(cursor.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO eventos_ingesta_etapa2 (
+                        bloque_id, huella_canonica, fue_repetido, origen, registrado_utc
+                    ) VALUES (?, ?, 0, ?, ?);
+                    """,
+                    (bloque_id, normalizado.huella_canonica, origen_limpio, ahora_utc),
+                )
+                conn.commit()
+
+                resultado = ResultadoIngestaEtapa2(
+                    estado="nuevo_registrado",
+                    es_repetido_canonico=False,
+                    es_repetido_exacto=False,
+                    bloque_id=bloque_id,
+                    frecuencia_actual=1,
+                    ahorro_acumulado_chars=0,
+                    normalizacion=asdict(normalizado),
+                    persistido_en=str(DB_FILE_ETAPA_2),
+                )
+        finally:
+            conn.close()
+
+    escribir_evento_log(
+        mensaje=(
+            f"Ingesta Etapa 2 estado='{resultado.estado}' bloque_id={resultado.bloque_id} "
+            f"freq={resultado.frecuencia_actual} ahorro_chars={resultado.ahorro_acumulado_chars}"
+        ),
+        nivel="INFO",
+        categoria="INGESTA_ETAPA2",
+        metadatos={
+            "bloque_id": resultado.bloque_id,
+            "estado": resultado.estado,
+            "huella_canonica": normalizado.huella_canonica[:16],
+            "origen": origen_limpio,
+        },
+    )
+    return resultado
+
+
+def listar_bloques_etapa_2(
+    limite: int = DEFAULT_BLOQUES_CONSULTA,
+    origen_filtro: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Consulta bloques registrados en SQLite y devuelve metricas agregadas."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_BLOQUES_CONSULTA,
+        minimo=1,
+        maximo=MAX_BLOQUES_CONSULTA,
+    )
+    origen_limpio = str(origen_filtro).strip() if origen_filtro else ""
+
+    with _LOCK_DB_ETAPA_2:
+        conn = _abrir_conexion_sqlite_etapa2()
+        try:
+            _crear_esquema_sqlite_etapa2(conn)
+            if origen_limpio:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM bloques_memoria
+                    WHERE origen = ?
+                    ORDER BY frecuencia_uso DESC, id DESC
+                    LIMIT ?;
+                    """,
+                    (origen_limpio, limite_seguro),
+                ).fetchall()
+                resumen_fila = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_bloques,
+                        COALESCE(SUM(frecuencia_uso), 0) AS suma_frecuencias,
+                        COALESCE(SUM(ahorro_estimado_chars), 0) AS suma_ahorro_chars
+                    FROM bloques_memoria
+                    WHERE origen = ?;
+                    """,
+                    (origen_limpio,),
+                ).fetchone()
+            else:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM bloques_memoria
+                    ORDER BY frecuencia_uso DESC, id DESC
+                    LIMIT ?;
+                    """,
+                    (limite_seguro,),
+                ).fetchall()
+                resumen_fila = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_bloques,
+                        COALESCE(SUM(frecuencia_uso), 0) AS suma_frecuencias,
+                        COALESCE(SUM(ahorro_estimado_chars), 0) AS suma_ahorro_chars
+                    FROM bloques_memoria;
+                    """,
+                ).fetchone()
+        finally:
+            conn.close()
+
+    bloques = [asdict(_fila_a_registro_bloque(f)) for f in filas]
+    return {
+        "etapa": ETAPA_SEGUNDA,
+        "archivo_db": str(DB_FILE_ETAPA_2),
+        "filtro_origen": origen_limpio or None,
+        "limite_solicitado": limite_seguro,
+        "total_bloques_en_base": int(resumen_fila["total_bloques"]),
+        "suma_frecuencias_uso": int(resumen_fila["suma_frecuencias"]),
+        "suma_ahorro_estimado_chars": int(resumen_fila["suma_ahorro_chars"]),
+        "bloques_devueltos": len(bloques),
+        "bloques": bloques,
+    }
+
+
+ESTADO_ETAPA_2: Dict[str, Any] = inicializar_base_etapa_2()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 2
+# ==============================================================================
+
+@app.route("/etapa-2", methods=["GET"])
+def ruta_etapa_2():
+    """Devuelve el estado de la base SQLite y resumen de la Etapa 2."""
+    resumen = inicializar_base_etapa_2()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEGUNDA,
+            "base_datos": resumen,
+            "rutas_etapa_2": [
+                "/etapa-2",
+                "/etapa-2/normalizar",
+                "/etapa-2/ingestar",
+                "/etapa-2/bloques",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-2/normalizar", methods=["POST", "GET"])
+def ruta_normalizar_etapa_2():
+    """Normaliza un texto y calcula sus huellas sin modificar la base SQLite."""
+    texto = ""
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+
+    resultado = analizar_y_normalizar_texto(texto)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEGUNDA,
+            "normalizacion": asdict(resultado),
+        }
+    )
+
+
+@app.route("/etapa-2/ingestar", methods=["POST", "GET"])
+def ruta_ingestar_etapa_2():
+    """Normaliza e ingesta un texto en SQLite detectando repeticiones canonicas."""
+    texto = ""
+    origen = "api"
+    etiqueta = "ingesta_etapa2"
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "ingesta_etapa2"))
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+            origen = str(request.form.get("origen", "form"))
+            etiqueta = str(request.form.get("etiqueta", "ingesta_etapa2"))
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+        origen = str(request.args.get("origen", "query"))
+        etiqueta = str(request.args.get("etiqueta", "ingesta_etapa2"))
+
+    if not str(texto or "").strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_SEGUNDA,
+                "mensaje": "Debes enviar un campo 'texto' no vacio para ingestar.",
+            },
+            codigo_http=400,
+        )
+
+    ingesta = ingestar_texto_en_sqlite_etapa_2(
+        texto_crudo=texto,
+        origen=origen,
+        etiqueta=etiqueta,
+    )
+    escribir_auditoria(
+        accion="INGESTA_BLOQUE_ETAPA2",
+        detalle=f"Estado={ingesta.estado}, bloque_id={ingesta.bloque_id}, freq={ingesta.frecuencia_actual}",
+        metadatos={
+            "bloque_id": ingesta.bloque_id,
+            "estado": ingesta.estado,
+            "origen": origen,
+        },
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEGUNDA,
+            "ingesta": asdict(ingesta),
+        }
+    )
+
+
+@app.route("/etapa-2/bloques", methods=["GET"])
+def ruta_bloques_etapa_2():
+    """Lista los bloques almacenados en SQLite para la Etapa 2."""
+    limite = request.args.get("limite", str(DEFAULT_BLOQUES_CONSULTA))
+    origen = request.args.get("origen")
+    listado = listar_bloques_etapa_2(limite=limite, origen_filtro=origen)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEGUNDA,
+            "consulta": listado,
+        }
+    )
+from collections import deque
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 3: EXTRACCION DE ESQUELETOS LOGICOS Y VARIABLES
+# ==============================================================================
+# Modulo de la Etapa 3 del motor C-Pro-Fractal.
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Analizar textos normalizados o crudos y separar su ESQUELETO LOGICO
+#      reutilizable (plantilla estructural) de las VARIABLES cambiantes
+#      (numeros, fechas, montos, identificadores, correos, URLs, codigos).
+#   2. Generar una firma estructural fractal (huella del esqueleto y huella
+#      combinada de esqueleto + variables) para detectar patrones conocidos
+#      aunque cambien los datos puntuales.
+#   3. Persistir esqueletos y variantes en SQLite (tablas `esqueletos_fractales`
+#      y `instancias_esqueleto`) con conteo de reutilizacion y ahorro
+#      estimado de recomputo.
+#   4. Ensamblar o reconstruir contenido a partir de un esqueleto guardado
+#      inyectando variables nuevas o previas.
+#   5. Exponer rutas HTTP `/etapa-3`, `/etapa-3/extraer`, `/etapa-3/ensamblar`
+#      y `/etapa-3/esqueletos` integradas con el log y auditoria base.
+# ==============================================================================
+
+ETAPA_TERCERA: int = 3
+DB_FILE_ETAPA_3: Path = DATA_DIR / "c_pro_fractal_etapa3.sqlite3"
+MAX_VARIABLES_POR_TEXTO: int = 500
+MAX_ESQUELETOS_CONSULTA: int = 200
+DEFAULT_ESQUELETOS_CONSULTA: int = 25
+MAX_HISTORIAL_RECIENTE_ETAPA_3: int = 100
+
+_LOCK_DB_ETAPA_3 = threading.RLock()
+_HISTORIAL_RECIENTE_ETAPA_3: deque = deque(maxlen=MAX_HISTORIAL_RECIENTE_ETAPA_3)
+
+
+@dataclass
+class VariableExtraida:
+    slot: str
+    tipo_variable: str
+    valor_original: str
+    valor_normalizado: str
+    posicion_inicio: int
+    posicion_fin: int
+
+
+@dataclass
+class ResultadoExtraccionEsqueleto:
+    texto_fuente: str
+    texto_limpio: str
+    esqueleto_texto: str
+    esqueleto_canonico: str
+    huella_esqueleto: str
+    huella_instancia: str
+    total_variables: int
+    resumen_tipos: Dict[str, int]
+    variables: List[Dict[str, Any]]
+    mapa_valores: Dict[str, str]
+
+
+@dataclass
+class RegistroEsqueletoSQLite:
+    id: int
+    huella_esqueleto: str
+    esqueleto_texto: str
+    esqueleto_canonico: str
+    origen: str
+    etiqueta: str
+    cantidad_slots: int
+    total_variables_acumuladas: int
+    veces_coincidio: int
+    veces_ensamblado: int
+    ahorro_chars_estimado: int
+    creado_utc: str
+    actualizado_utc: str
+
+
+@dataclass
+class ResultadoProcesamientoEsqueleto:
+    estado: str
+    esqueleto_ya_existia: bool
+    instancia_repetida: bool
+    esqueleto_id: int
+    instancia_id: int
+    veces_coincidio: int
+    ahorro_chars_esqueleto: int
+    extraccion: Dict[str, Any]
+    persistido_en: str
+
+
+@dataclass
+class ResultadoEnsamblajeEsqueleto:
+    esqueleto_id: int
+    huella_esqueleto: str
+    esqueleto_base: str
+    variables_aplicadas: Dict[str, str]
+    slots_faltantes: List[str]
+    texto_ensamblado: str
+    huella_resultado: str
+    ensamblado_utc: str
+
+
+# ==============================================================================
+# PATRONES Y EXTRACTOR DETERMINISTA DE VARIABLES + ESQUELETOS
+# ==============================================================================
+
+_RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_RE_URL = re.compile(r"\bhttps?://[^\s<>\"']+\b", re.IGNORECASE)
+_RE_FECHA_ISO = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b")
+_RE_FECHA_LAT = re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b")
+_RE_MONTO_O_NUMERO = re.compile(
+    r"(?:[$€£¥]|USD|EUR|VES|Bs\.?)\s*\d[\d.,]*|\b\d+(?:[.,]\d+)?%?\b",
+    re.IGNORECASE,
+)
+_RE_CODIGO_ALFA = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{4,}\b")
+_RE_COMILLAS = re.compile(r"\"([^\"]{1,120})\"|'([^']{1,120})'")
+
+_REGLAS_EXTRACCION_ORDENADAS: List[Tuple[str, re.Pattern]] = [
+    ("URL", _RE_URL),
+    ("CORREO", _RE_EMAIL),
+    ("FECHA", _RE_FECHA_ISO),
+    ("FECHA", _RE_FECHA_LAT),
+    ("CODIGO", _RE_CODIGO_ALFA),
+    ("CIFRA", _RE_MONTO_O_NUMERO),
+    ("TEXTO_ENTRE_COMILLAS", _RE_COMILLAS),
+]
+
+
+def _rangos_se_solapan(
+    inicio: int,
+    fin: int,
+    ocupados: List[Tuple[int, int]],
+) -> bool:
+    """Verifica si un rango [inicio, fin) se superpone con rangos ya capturados."""
+    for a, b in ocupados:
+        if inicio < b and fin > a:
+            return True
+    return False
+
+
+def _extraer_candidatos_variables(texto: str) -> List[Tuple[int, int, str, str]]:
+    """Detecta segmentos variables no solapados ordenados por posicion en texto."""
+    candidatos: List[Tuple[int, int, str, str]] = []
+    rangos_tomados: List[Tuple[int, int]] = []
+
+    for tipo_var, patron in _REGLAS_EXTRACCION_ORDENADAS:
+        for match in patron.finditer(texto):
+            inicio, fin = match.span()
+            if inicio >= fin:
+                continue
+            if _rangos_se_solapan(inicio, fin, rangos_tomados):
+                continue
+
+            if tipo_var == "TEXTO_ENTRE_COMILLAS":
+                grupo_1 = match.group(1)
+                grupo_2 = match.group(2)
+                valor_crudo = grupo_1 if grupo_1 is not None else (grupo_2 or match.group(0))
+            else:
+                valor_crudo = match.group(0)
+
+            valor_limpio = limpiar_texto_base(valor_crudo)
+            if not valor_limpio:
+                continue
+
+            rangos_tomados.append((inicio, fin))
+            candidatos.append((inicio, fin, tipo_var, valor_limpio))
+            if len(candidatos) >= MAX_VARIABLES_POR_TEXTO:
+                break
+        if len(candidatos) >= MAX_VARIABLES_POR_TEXTO:
+            break
+
+    candidatos.sort(key=lambda item: item[0])
+    return candidatos
+
+
+def extraer_esqueleto_y_variables(texto_crudo: Any) -> ResultadoExtraccionEsqueleto:
+    """Separa un texto en su esqueleto logico (con slots {{VAR_n}}) y variables."""
+    texto_limpio = limpiar_texto_base(texto_crudo)
+    if not texto_limpio:
+        huella_esq = calcular_sha256_texto("")
+        huella_inst = calcular_sha256_texto("::")
+        return ResultadoExtraccionEsqueleto(
+            texto_fuente=_sanear_entrada_texto(texto_crudo),
+            texto_limpio="",
+            esqueleto_texto="",
+            esqueleto_canonico="",
+            huella_esqueleto=huella_esq,
+            huella_instancia=huella_inst,
+            total_variables=0,
+            resumen_tipos={},
+            variables=[],
+            mapa_valores={},
+        )
+
+    candidatos = _extraer_candidatos_variables(texto_limpio)
+    conteo_por_tipo: Dict[str, int] = {}
+    variables_obj: List[VariableExtraida] = []
+    mapa_valores: Dict[str, str] = {}
+
+    partes_esqueleto: List[str] = []
+    cursor = 0
+
+    for indice, (inicio, fin, tipo_var, valor_limpio) in enumerate(candidatos, start=1):
+        conteo_por_tipo[tipo_var] = conteo_por_tipo.get(tipo_var, 0) + 1
+        slot_nombre = f"{{{{{tipo_var}_{indice}}}}}"
+
+        if cursor < inicio:
+            partes_esqueleto.append(texto_limpio[cursor:inicio])
+        partes_esqueleto.append(slot_nombre)
+        cursor = fin
+
+        var_item = VariableExtraida(
+            slot=slot_nombre,
+            tipo_variable=tipo_var,
+            valor_original=texto_limpio[inicio:fin],
+            valor_normalizado=valor_limpio,
+            posicion_inicio=inicio,
+            posicion_fin=fin,
+        )
+        variables_obj.append(var_item)
+        mapa_valores[slot_nombre] = valor_limpio
+
+    if cursor < len(texto_limpio):
+        partes_esqueleto.append(texto_limpio[cursor:])
+
+    esqueleto_texto = limpiar_texto_base("".join(partes_esqueleto))
+    esqueleto_canonico = _construir_esqueleto_canonico_conservando_slots(esqueleto_texto)
+
+    huella_esqueleto = calcular_sha256_texto(esqueleto_canonico)
+    firma_variables = json.dumps(mapa_valores, ensure_ascii=False, sort_keys=True)
+    huella_instancia = calcular_sha256_texto(f"{huella_esqueleto}::{firma_variables}")
+
+    return ResultadoExtraccionEsqueleto(
+        texto_fuente=_sanear_entrada_texto(texto_crudo),
+        texto_limpio=texto_limpio,
+        esqueleto_texto=esqueleto_texto,
+        esqueleto_canonico=esqueleto_canonico,
+        huella_esqueleto=huella_esqueleto,
+        huella_instancia=huella_instancia,
+        total_variables=len(variables_obj),
+        resumen_tipos=conteo_por_tipo,
+        variables=[asdict(v) for v in variables_obj],
+        mapa_valores=mapa_valores,
+    )
+
+
+def _construir_esqueleto_canonico_conservando_slots(esqueleto_texto: str) -> str:
+    """Normaliza minusculas y espacios en el esqueleto sin alterar {{SLOT_N}}."""
+    if not esqueleto_texto:
+        return ""
+    protegidos: Dict[str, str] = {}
+    patron_slot = re.compile(r"\{\{[A-Z0-9_]+\}\}")
+
+    def _reemplazar_token(match: re.Match) -> str:
+        clave = f"__CPFSLOT_{len(protegidos)}__"
+        protegidos[clave] = match.group(0)
+        return f" {clave} "
+
+    temporal = patron_slot.sub(_reemplazar_token, esqueleto_texto)
+    canon = construir_texto_canonico(temporal)
+
+    for clave, slot_real in protegidos.items():
+        canon = re.sub(
+            re.escape(clave.lower()),
+            slot_real,
+            canon,
+            flags=re.IGNORECASE,
+        )
+
+    canon = _RE_ESPACIOS_MULTIPLES.sub(" ", canon).strip()
+    return canon
+
+
+def ensamblar_desde_esqueleto(
+    esqueleto_texto: str,
+    variables_entrada: Optional[Dict[str, Any]] = None,
+    variables_por_defecto: Optional[Dict[str, str]] = None,
+) -> ResultadoEnsamblajeEsqueleto:
+    """Inyecta variables en un esqueleto logico y reporta slots faltantes."""
+    base_esq = str(esqueleto_texto or "")
+    valores_base: Dict[str, str] = dict(variables_por_defecto or {})
+    entradas_dict = variables_entrada if isinstance(variables_entrada, dict) else {}
+
+    for clave, valor in entradas_dict.items():
+        clave_str = str(clave).strip()
+        if not clave_str:
+            continue
+        slot_formateado = (
+            clave_str
+            if (clave_str.startswith("{{") and clave_str.endswith("}}"))
+            else f"{{{{{clave_str.upper()}}}}}"
+        )
+        valores_base[slot_formateado] = str(valor if valor is not None else "")
+
+    slots_detectados = re.findall(r"\{\{[A-Z0-9_]+\}\}", base_esq)
+    slots_faltantes: List[str] = []
+    variables_aplicadas: Dict[str, str] = {}
+
+    resultado_texto = base_esq
+    for slot in slots_detectados:
+        if slot in valores_base and valores_base[slot] != "":
+            valor_inyectado = valores_base[slot]
+            variables_aplicadas[slot] = valor_inyectado
+            resultado_texto = resultado_texto.replace(slot, valor_inyectado, 1)
+        else:
+            if slot not in slots_faltantes:
+                slots_faltantes.append(slot)
+
+    texto_final = limpiar_texto_base(resultado_texto)
+    return ResultadoEnsamblajeEsqueleto(
+        esqueleto_id=0,
+        huella_esqueleto=calcular_sha256_texto(
+            _construir_esqueleto_canonico_conservando_slots(base_esq)
+        ),
+        esqueleto_base=base_esq,
+        variables_aplicadas=variables_aplicadas,
+        slots_faltantes=slots_faltantes,
+        texto_ensamblado=texto_final,
+        huella_resultado=calcular_sha256_texto(texto_final),
+        ensamblado_utc=obtener_timestamp_utc(),
+    )
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSULTA DE ESQUELETOS EN SQLITE (ETAPA 3)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa3() -> sqlite3.Connection:
+    """Abre una conexion SQLite dedicada a esqueletos fractales en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_3),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa3(conn: sqlite3.Connection) -> None:
+    """Crea tablas e indices de esqueletos fractales e instancias de variables."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS esqueletos_fractales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            huella_esqueleto TEXT NOT NULL UNIQUE,
+            esqueleto_texto TEXT NOT NULL,
+            esqueleto_canonico TEXT NOT NULL,
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'sin_etiqueta',
+            cantidad_slots INTEGER NOT NULL DEFAULT 0,
+            total_variables_acumuladas INTEGER NOT NULL DEFAULT 0,
+            veces_coincidio INTEGER NOT NULL DEFAULT 1,
+            veces_ensamblado INTEGER NOT NULL DEFAULT 0,
+            ahorro_chars_estimado INTEGER NOT NULL DEFAULT 0,
+            creado_utc TEXT NOT NULL,
+            actualizado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS instancias_esqueleto (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            esqueleto_id INTEGER NOT NULL,
+            huella_instancia TEXT NOT NULL,
+            variables_json TEXT NOT NULL,
+            total_variables INTEGER NOT NULL DEFAULT 0,
+            origen TEXT NOT NULL DEFAULT 'general',
+            registrado_utc TEXT NOT NULL,
+            FOREIGN KEY (esqueleto_id) REFERENCES esqueletos_fractales(id)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_esqueletos_huella
+        ON esqueletos_fractales (huella_esqueleto);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_esqueletos_coincidencias
+        ON esqueletos_fractales (veces_coincidio DESC, id DESC);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_instancias_esqueleto_id
+        ON instancias_esqueleto (esqueleto_id);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_3() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 3 y devuelve su estado."""
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_esqueletos = conn.execute(
+                "SELECT COUNT(*) FROM esqueletos_fractales;"
+            ).fetchone()[0]
+            total_instancias = conn.execute(
+                "SELECT COUNT(*) FROM instancias_esqueleto;"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    info = {
+        "etapa": ETAPA_TERCERA,
+        "archivo_db": str(DB_FILE_ETAPA_3),
+        "existe_db": DB_FILE_ETAPA_3.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_3.stat().st_size if DB_FILE_ETAPA_3.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_esqueletos_unicos": int(total_esqueletos),
+        "total_instancias_registradas": int(total_instancias),
+        "historial_en_memoria": len(_HISTORIAL_RECIENTE_ETAPA_3),
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_TERCERA} esqueleto-SQLite lista en {DB_FILE_ETAPA_3.name} "
+            f"(esqueletos={info['total_esqueletos_unicos']}, instancias={info['total_instancias_registradas']})."
+        ),
+        nivel="INFO",
+        categoria="ESQUELETOS_ETAPA3",
+        metadatos=info,
+    )
+    return info
+
+
+def _fila_a_registro_esqueleto(fila: sqlite3.Row) -> RegistroEsqueletoSQLite:
+    """Convierte una fila SQLite de `esqueletos_fractales` en dataclass."""
+    return RegistroEsqueletoSQLite(
+        id=int(fila["id"]),
+        huella_esqueleto=str(fila["huella_esqueleto"]),
+        esqueleto_texto=str(fila["esqueleto_texto"]),
+        esqueleto_canonico=str(fila["esqueleto_canonico"]),
+        origen=str(fila["origen"]),
+        etiqueta=str(fila["etiqueta"]),
+        cantidad_slots=int(fila["cantidad_slots"]),
+        total_variables_acumuladas=int(fila["total_variables_acumuladas"]),
+        veces_coincidio=int(fila["veces_coincidio"]),
+        veces_ensamblado=int(fila["veces_ensamblado"]),
+        ahorro_chars_estimado=int(fila["ahorro_chars_estimado"]),
+        creado_utc=str(fila["creado_utc"]),
+        actualizado_utc=str(fila["actualizado_utc"]),
+    )
+
+
+def registrar_extraccion_esqueleto_etapa_3(
+    texto_crudo: Any,
+    origen: str = "general",
+    etiqueta: str = "esqueleto_etapa3",
+) -> ResultadoProcesamientoEsqueleto:
+    """Extrae esqueleto + variables y persiste en SQLite reutilizando esqueletos."""
+    extraccion = extraer_esqueleto_y_variables(texto_crudo)
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "esqueleto_etapa3").strip() or "esqueleto_etapa3")[:64]
+    ahora_utc = obtener_timestamp_utc()
+    longitud_esqueleto = len(extraccion.esqueleto_canonico)
+    vars_json = json.dumps(extraccion.mapa_valores, ensure_ascii=False, sort_keys=True)
+
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            existente = conn.execute(
+                """
+                SELECT *
+                FROM esqueletos_fractales
+                WHERE huella_esqueleto = ?
+                LIMIT 1;
+                """,
+                (extraccion.huella_esqueleto,),
+            ).fetchone()
+
+            if existente is not None:
+                esqueleto_id = int(existente["id"])
+                veces_prev = int(existente["veces_coincidio"])
+                veces_nuevo = veces_prev + 1
+                vars_acum = int(existente["total_variables_acumuladas"]) + extraccion.total_variables
+                ahorro_nuevo = int(existente["ahorro_chars_estimado"]) + longitud_esqueleto
+
+                instancia_previa = conn.execute(
+                    """
+                    SELECT id
+                    FROM instancias_esqueleto
+                    WHERE esqueleto_id = ? AND huella_instancia = ?
+                    LIMIT 1;
+                    """,
+                    (esqueleto_id, extraccion.huella_instancia),
+                ).fetchone()
+                instancia_repetida = instancia_previa is not None
+
+                conn.execute(
+                    """
+                    UPDATE esqueletos_fractales
+                    SET veces_coincidio = ?,
+                        total_variables_acumuladas = ?,
+                        ahorro_chars_estimado = ?,
+                        actualizado_utc = ?
+                    WHERE id = ?;
+                    """,
+                    (veces_nuevo, vars_acum, ahorro_nuevo, ahora_utc, esqueleto_id),
+                )
+                cursor_inst = conn.execute(
+                    """
+                    INSERT INTO instancias_esqueleto (
+                        esqueleto_id, huella_instancia, variables_json,
+                        total_variables, origen, registrado_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        esqueleto_id,
+                        extraccion.huella_instancia,
+                        vars_json,
+                        extraccion.total_variables,
+                        origen_limpio,
+                        ahora_utc,
+                    ),
+                )
+                instancia_id = int(cursor_inst.lastrowid)
+                conn.commit()
+
+                estado_final = (
+                    "instancia_identica"
+                    if instancia_repetida
+                    else "esqueleto_reutilizado_variables_nuevas"
+                )
+                resultado = ResultadoProcesamientoEsqueleto(
+                    estado=estado_final,
+                    esqueleto_ya_existia=True,
+                    instancia_repetida=instancia_repetida,
+                    esqueleto_id=esqueleto_id,
+                    instancia_id=instancia_id,
+                    veces_coincidio=veces_nuevo,
+                    ahorro_chars_esqueleto=ahorro_nuevo,
+                    extraccion=asdict(extraccion),
+                    persistido_en=str(DB_FILE_ETAPA_3),
+                )
+            else:
+                cursor_esq = conn.execute(
+                    """
+                    INSERT INTO esqueletos_fractales (
+                        huella_esqueleto,
+                        esqueleto_texto,
+                        esqueleto_canonico,
+                        origen,
+                        etiqueta,
+                        cantidad_slots,
+                        total_variables_acumuladas,
+                        veces_coincidio,
+                        veces_ensamblado,
+                        ahorro_chars_estimado,
+                        creado_utc,
+                        actualizado_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?);
+                    """,
+                    (
+                        extraccion.huella_esqueleto,
+                        extraccion.esqueleto_texto,
+                        extraccion.esqueleto_canonico,
+                        origen_limpio,
+                        etiqueta_limpia,
+                        extraccion.total_variables,
+                        extraccion.total_variables,
+                        ahora_utc,
+                        ahora_utc,
+                    ),
+                )
+                esqueleto_id = int(cursor_esq.lastrowid)
+                cursor_inst = conn.execute(
+                    """
+                    INSERT INTO instancias_esqueleto (
+                        esqueleto_id, huella_instancia, variables_json,
+                        total_variables, origen, registrado_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        esqueleto_id,
+                        extraccion.huella_instancia,
+                        vars_json,
+                        extraccion.total_variables,
+                        origen_limpio,
+                        ahora_utc,
+                    ),
+                )
+                instancia_id = int(cursor_inst.lastrowid)
+                conn.commit()
+
+                resultado = ResultadoProcesamientoEsqueleto(
+                    estado="esqueleto_nuevo_creado",
+                    esqueleto_ya_existia=False,
+                    instancia_repetida=False,
+                    esqueleto_id=esqueleto_id,
+                    instancia_id=instancia_id,
+                    veces_coincidio=1,
+                    ahorro_chars_esqueleto=0,
+                    extraccion=asdict(extraccion),
+                    persistido_en=str(DB_FILE_ETAPA_3),
+                )
+        finally:
+            conn.close()
+
+    _HISTORIAL_RECIENTE_ETAPA_3.append(
+        {
+            "registrado_utc": ahora_utc,
+            "estado": resultado.estado,
+            "esqueleto_id": resultado.esqueleto_id,
+            "instancia_id": resultado.instancia_id,
+            "huella_esqueleto": extraccion.huella_esqueleto[:16],
+            "total_variables": extraccion.total_variables,
+        }
+    )
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa 3 estado='{resultado.estado}' esqueleto_id={resultado.esqueleto_id} "
+            f"vars={extraccion.total_variables} ahorro_chars={resultado.ahorro_chars_esqueleto}"
+        ),
+        nivel="INFO",
+        categoria="EXTRACCION_ETAPA3",
+        metadatos={
+            "esqueleto_id": resultado.esqueleto_id,
+            "estado": resultado.estado,
+            "origen": origen_limpio,
+        },
+    )
+    return resultado
+
+
+def listar_esqueletos_etapa_3(
+    limite: int = DEFAULT_ESQUELETOS_CONSULTA,
+    origen_filtro: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Consulta esqueletos fractales registrados y metricas de reutilizacion."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_ESQUELETOS_CONSULTA,
+        minimo=1,
+        maximo=MAX_ESQUELETOS_CONSULTA,
+    )
+    origen_limpio = str(origen_filtro).strip() if origen_filtro else ""
+
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            if origen_limpio:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM esqueletos_fractales
+                    WHERE origen = ?
+                    ORDER BY veces_coincidio DESC, id DESC
+                    LIMIT ?;
+                    """,
+                    (origen_limpio, limite_seguro),
+                ).fetchall()
+                resumen = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_esqueletos,
+                        COALESCE(SUM(veces_coincidio), 0) AS suma_coincidencias,
+                        COALESCE(SUM(veces_ensamblado), 0) AS suma_ensamblajes,
+                        COALESCE(SUM(ahorro_chars_estimado), 0) AS suma_ahorro_chars
+                    FROM esqueletos_fractales
+                    WHERE origen = ?;
+                    """,
+                    (origen_limpio,),
+                ).fetchone()
+            else:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM esqueletos_fractales
+                    ORDER BY veces_coincidio DESC, id DESC
+                    LIMIT ?;
+                    """,
+                    (limite_seguro,),
+                ).fetchall()
+                resumen = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_esqueletos,
+                        COALESCE(SUM(veces_coincidio), 0) AS suma_coincidencias,
+                        COALESCE(SUM(veces_ensamblado), 0) AS suma_ensamblajes,
+                        COALESCE(SUM(ahorro_chars_estimado), 0) AS suma_ahorro_chars
+                    FROM esqueletos_fractales;
+                    """,
+                ).fetchone()
+        finally:
+            conn.close()
+
+    esqueletos = [asdict(_fila_a_registro_esqueleto(f)) for f in filas]
+    return {
+        "etapa": ETAPA_TERCERA,
+        "archivo_db": str(DB_FILE_ETAPA_3),
+        "filtro_origen": origen_limpio or None,
+        "limite_solicitado": limite_seguro,
+        "total_esqueletos_en_base": int(resumen["total_esqueletos"]),
+        "suma_coincidencias": int(resumen["suma_coincidencias"]),
+        "suma_ensamblajes": int(resumen["suma_ensamblajes"]),
+        "suma_ahorro_chars_estimado": int(resumen["suma_ahorro_chars"]),
+        "esqueletos_devueltos": len(esqueletos),
+        "esqueletos": esqueletos,
+    }
+
+
+def ensamblar_por_id_o_huella_etapa_3(
+    esqueleto_id: Optional[int] = None,
+    huella_esqueleto: Optional[str] = None,
+    variables_entrada: Optional[Dict[str, Any]] = None,
+) -> Optional[ResultadoEnsamblajeEsqueleto]:
+    """Busca un esqueleto guardado en SQLite, inyecta variables y actualiza contador."""
+    huella_limpia = str(huella_esqueleto or "").strip().lower()
+    if esqueleto_id is None and not huella_limpia:
+        return None
+
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            if esqueleto_id is not None:
+                fila = conn.execute(
+                    "SELECT * FROM esqueletos_fractales WHERE id = ? LIMIT 1;",
+                    (int(esqueleto_id),),
+                ).fetchone()
+            else:
+                fila = conn.execute(
+                    "SELECT * FROM esqueletos_fractales WHERE huella_esqueleto = ? LIMIT 1;",
+                    (huella_limpia,),
+                ).fetchone()
+
+            if fila is None:
+                return None
+
+            ultima_inst = conn.execute(
+                """
+                SELECT variables_json
+                FROM instancias_esqueleto
+                WHERE esqueleto_id = ?
+                ORDER BY id DESC
+                LIMIT 1;
+                """,
+                (int(fila["id"]),),
+            ).fetchone()
+
+            vars_previas: Dict[str, str] = {}
+            if ultima_inst is not None:
+                try:
+                    cargado = json.loads(ultima_inst["variables_json"])
+                    if isinstance(cargado, dict):
+                        vars_previas = {str(k): str(v) for k, v in cargado.items()}
+                except (TypeError, ValueError):
+                    vars_previas = {}
+
+            ensamblado = ensamblar_desde_esqueleto(
+                esqueleto_texto=str(fila["esqueleto_texto"]),
+                variables_entrada=variables_entrada,
+                variables_por_defecto=vars_previas,
+            )
+            ensamblado.esqueleto_id = int(fila["id"])
+
+            conn.execute(
+                """
+                UPDATE esqueletos_fractales
+                SET veces_ensamblado = veces_ensamblado + 1,
+                    actualizado_utc = ?
+                WHERE id = ?;
+                """,
+                (obtener_timestamp_utc(), int(fila["id"])),
+            )
+            conn.commit()
+            return ensamblado
+        finally:
+            conn.close()
+
+
+ESTADO_ETAPA_3: Dict[str, Any] = inicializar_base_etapa_3()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 3
+# ==============================================================================
+
+@app.route("/etapa-3", methods=["GET"])
+def ruta_etapa_3():
+    """Devuelve el estado de esqueletos fractales e instancias de la Etapa 3."""
+    info_base = inicializar_base_etapa_3()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_TERCERA,
+            "base_esqueletos": info_base,
+            "historial_reciente": list(_HISTORIAL_RECIENTE_ETAPA_3)[-15:],
+            "rutas_etapa_3": [
+                "/etapa-3",
+                "/etapa-3/extraer",
+                "/etapa-3/ensamblar",
+                "/etapa-3/esqueletos",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-3/extraer", methods=["POST", "GET"])
+def ruta_extraer_etapa_3():
+    """Extrae esqueleto y variables; si se pasa persistir=1 guarda en SQLite."""
+    texto = ""
+    origen = "api"
+    etiqueta = "extraccion_etapa3"
+    persistir = True
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "extraccion_etapa3"))
+            if "persistir" in datos:
+                persistir = bool(datos.get("persistir"))
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+            origen = str(request.form.get("origen", "form"))
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+        origen = str(request.args.get("origen", "query"))
+        persistir = str(request.args.get("persistir", "1")).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+
+    if not str(texto or "").strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_TERCERA,
+                "mensaje": "Debes enviar un campo 'texto' no vacio para extraer esqueleto.",
+            },
+            codigo_http=400,
+        )
+
+    if persistir:
+        procesado = registrar_extraccion_esqueleto_etapa_3(
+            texto_crudo=texto,
+            origen=origen,
+            etiqueta=etiqueta,
+        )
+        escribir_auditoria(
+            accion="EXTRACCION_ESQUELETO_ETAPA3",
+            detalle=(
+                f"Estado={procesado.estado}, esqueleto_id={procesado.esqueleto_id}, "
+                f"veces_coincidio={procesado.veces_coincidio}"
+            ),
+            metadatos={
+                "esqueleto_id": procesado.esqueleto_id,
+                "instancia_id": procesado.instancia_id,
+                "estado": procesado.estado,
+            },
+        )
+        return _responder_json(
+            {
+                "estado": "ok",
+                "etapa": ETAPA_TERCERA,
+                "persistido": True,
+                "resultado": asdict(procesado),
+            }
+        )
+
+    extraccion_pura = extraer_esqueleto_y_variables(texto)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_TERCERA,
+            "persistido": False,
+            "extraccion": asdict(extraccion_pura),
+        }
+    )
+
+
+@app.route("/etapa-3/ensamblar", methods=["POST", "GET"])
+def ruta_ensamblar_etapa_3():
+    """Ensambla texto inyectando variables en un esqueleto guardado o enviado."""
+    esqueleto_id_raw = None
+    huella_esq = None
+    esqueleto_directo = None
+    variables_dict: Dict[str, Any] = {}
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            esqueleto_id_raw = datos.get("esqueleto_id")
+            huella_esq = datos.get("huella_esqueleto")
+            esqueleto_directo = datos.get("esqueleto")
+            if isinstance(datos.get("variables"), dict):
+                variables_dict = datos.get("variables")
+    else:
+        esqueleto_id_raw = request.args.get("esqueleto_id")
+        huella_esq = request.args.get("huella_esqueleto")
+        esqueleto_directo = request.args.get("esqueleto")
+
+    if esqueleto_directo:
+        ensamblado = ensamblar_desde_esqueleto(
+            esqueleto_texto=str(esqueleto_directo),
+            variables_entrada=variables_dict,
+        )
+        return _responder_json(
+            {
+                "estado": "ok",
+                "etapa": ETAPA_TERCERA,
+                "fuente": "esqueleto_directo",
+                "ensamblaje": asdict(ensamblado),
+            }
+        )
+
+    id_entero: Optional[int] = None
+    if esqueleto_id_raw is not None and str(esqueleto_id_raw).strip() != "":
+        id_entero = parsear_entero_seguro(esqueleto_id_raw, defecto=-1, minimo=1)
+        if id_entero == -1:
+            return _responder_json(
+                {
+                    "estado": "error",
+                    "codigo": 400,
+                    "etapa": ETAPA_TERCERA,
+                    "mensaje": "El parametro 'esqueleto_id' debe ser un entero positivo.",
+                },
+                codigo_http=400,
+            )
+
+    ensamblado_db = ensamblar_por_id_o_huella_etapa_3(
+        esqueleto_id=id_entero,
+        huella_esqueleto=str(huella_esq or ""),
+        variables_entrada=variables_dict,
+    )
+    if ensamblado_db is None:
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 404,
+                "etapa": ETAPA_TERCERA,
+                "mensaje": "No se encontro el esqueleto solicitado en SQLite.",
+            },
+            codigo_http=404,
+        )
+
+    escribir_auditoria(
+        accion="ENSAMBLAJE_ESQUELETO_ETAPA3",
+        detalle=(
+            f"Esqueleto_id={ensamblado_db.esqueleto_id}, "
+            f"slots_faltantes={len(ensamblado_db.slots_faltantes)}"
+        ),
+        metadatos={
+            "esqueleto_id": ensamblado_db.esqueleto_id,
+            "huella_resultado": ensamblado_db.huella_resultado[:16],
+        },
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_TERCERA,
+            "fuente": "sqlite_esqueletos_fractales",
+            "ensamblaje": asdict(ensamblado_db),
+        }
+    )
+
+
+@app.route("/etapa-3/esqueletos", methods=["GET"])
+def ruta_esqueletos_etapa_3():
+    """Lista los esqueletos fractales registrados y sus metricas de ahorro."""
+    limite = request.args.get("limite", str(DEFAULT_ESQUELETOS_CONSULTA))
+    origen = request.args.get("origen")
+    listado = listar_esqueletos_etapa_3(limite=limite, origen_filtro=origen)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_TERCERA,
+            "consulta": listado,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
