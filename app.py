@@ -5248,6 +5248,752 @@ def ruta_promover_cache_etapa_6():
             "promocion": promovido,
         }
     )
+from collections import deque
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 7: TELEMETRIA, METRICAS GLOBALES Y CIERRE DE BLOQUE 1
+# ==============================================================================
+# Modulo de la Etapa 7 del motor C-Pro-Fractal.
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Consolidar telemetria y metricas del Bloque 1 (Etapas 1 a 7) unificando
+#      datos de estructura, SQLite (bloques, esqueletos, decisiones RACM,
+#      lotes de chunks y cache fractal) y uso de recursos del proceso.
+#   2. Registrar instantaneas (snapshots) de telemetria en SQLite
+#      (`telemetria_bloque1_etapa7`) y en memoria reciente para seguimiento
+#      operativo en instancias ligeras.
+#   3. Generar reportes consolidados de ahorro acumulado, distribucion de rutas
+#      y salud general de las primeras 7 etapas.
+#   4. Exponer rutas HTTP `/etapa-7`, `/etapa-7/telemetria`,
+#      `/etapa-7/consolidar` y `/etapa-7/historial` integradas con los logs
+#      y auditoria de la Etapa 1.
+# ==============================================================================
+
+ETAPA_SEPTIMA: int = 7
+BLOQUE_CERRADO: int = 1
+DB_FILE_ETAPA_7: Path = DATA_DIR / "c_pro_fractal_etapa7.sqlite3"
+
+MAX_HISTORIAL_TELEMETRIA_ETAPA_7: int = 200
+DEFAULT_HISTORIAL_TELEMETRIA_ETAPA_7: int = 25
+MAX_MEMORIA_TELEMETRIA_ETAPA_7: int = 100
+
+_LOCK_DB_ETAPA_7 = threading.RLock()
+_VENTANA_TELEMETRIA_ETAPA_7: deque = deque(maxlen=MAX_MEMORIA_TELEMETRIA_ETAPA_7)
+
+
+@dataclass
+class MetricasSubsistemaEtapa7:
+    etapa: int
+    nombre: str
+    disponible: bool
+    archivo_db: Optional[str]
+    existe_db: bool
+    tamano_bytes: int
+    contadores: Dict[str, Any]
+
+
+@dataclass
+class ConsolidadoBloque1Etapa7:
+    proyecto: str
+    codigo_interno: str
+    version: str
+    etapa_actual: int
+    bloque_actual: int
+    etapas_completadas_en_bloque: int
+    estado_general_bloque: str
+    generado_utc: str
+    uptime_segundos: float
+    memoria_proceso_rss_bytes: Optional[int]
+    ahorro_total_chars_estimado: int
+    promedio_ahorro_racm_pct: float
+    total_operaciones_registradas: int
+    subsistemas: Dict[str, Dict[str, Any]]
+    siguiente_bloque: Dict[str, Any]
+
+
+@dataclass
+class RegistroTelemetriaSQLite:
+    id: int
+    origen: str
+    etiqueta: str
+    estado_general_bloque: str
+    ahorro_total_chars_estimado: int
+    promedio_ahorro_racm_pct: float
+    total_operaciones_registradas: int
+    registrado_utc: str
+
+
+# ==============================================================================
+# RECOLECCION DE TELEMETRIA POR SUBSISTEMA (ETAPAS 1 A 6)
+# ==============================================================================
+
+def _obtener_rss_proceso_bytes() -> Optional[int]:
+    """Intenta leer el RSS del proceso actual de forma portable y segura."""
+    try:
+        import resource
+
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if rss_kb and int(rss_kb) > 0:
+            if sys.platform.startswith("darwin"):
+                return int(rss_kb)
+            return int(rss_kb) * 1024
+    except (ImportError, OSError, ValueError):
+        pass
+
+    estado_proc = Path("/proc/self/status")
+    if estado_proc.exists():
+        try:
+            for linea in estado_proc.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if linea.startswith("VmRSS:"):
+                    partes = linea.split()
+                    if len(partes) >= 2:
+                        return int(partes[1]) * 1024
+        except (OSError, ValueError):
+            pass
+
+    return None
+
+
+def _consultar_metricas_etapa_1() -> MetricasSubsistemaEtapa7:
+    """Recolecta estado de estructura, directorios y registros de la Etapa 1."""
+    resumen_e1 = construir_resumen_etapa_1()
+    dirs_ok = sum(
+        1
+        for d in resumen_e1.directorios
+        if d.get("existe_actual") and d.get("escribible") and d.get("prueba_escritura_ok")
+    )
+    tam_logs = 0
+    for ruta_log in (BOOT_LOG_FILE, AUDIT_LOG_FILE):
+        if ruta_log.exists():
+            try:
+                tam_logs += int(ruta_log.stat().st_size)
+            except OSError:
+                pass
+
+    return MetricasSubsistemaEtapa7(
+        etapa=1,
+        nombre="estructura_y_diagnostico",
+        disponible=resumen_e1.estado_general != "error_critico",
+        archivo_db=None,
+        existe_db=False,
+        tamano_bytes=tam_logs,
+        contadores={
+            "estado_general": resumen_e1.estado_general,
+            "directorios_operativos": dirs_ok,
+            "directorios_total": len(resumen_e1.directorios),
+            "bytes_logs": tam_logs,
+        },
+    )
+
+
+def _consultar_metricas_etapa_2() -> MetricasSubsistemaEtapa7:
+    """Recolecta contadores y ahorro de caracteres de la Etapa 2."""
+    existe = DB_FILE_ETAPA_2.exists()
+    tam_db = int(DB_FILE_ETAPA_2.stat().st_size) if existe else 0
+    total_bloques = 0
+    suma_frec = 0
+    ahorro_chars = 0
+    total_eventos = 0
+
+    if existe:
+        with _LOCK_DB_ETAPA_2:
+            conn = _abrir_conexion_sqlite_etapa2()
+            try:
+                _crear_esquema_sqlite_etapa2(conn)
+                fila = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_bloques,
+                        COALESCE(SUM(frecuencia_uso), 0) AS suma_frec,
+                        COALESCE(SUM(ahorro_estimado_chars), 0) AS ahorro_chars
+                    FROM bloques_memoria;
+                    """
+                ).fetchone()
+                ev_fila = conn.execute(
+                    "SELECT COUNT(*) AS total_ev FROM eventos_ingesta_etapa2;"
+                ).fetchone()
+                total_bloques = int(fila["total_bloques"])
+                suma_frec = int(fila["suma_frec"])
+                ahorro_chars = int(fila["ahorro_chars"])
+                total_eventos = int(ev_fila["total_ev"])
+            finally:
+                conn.close()
+
+    return MetricasSubsistemaEtapa7(
+        etapa=2,
+        nombre="normalizacion_y_bloques_sqlite",
+        disponible=True,
+        archivo_db=str(DB_FILE_ETAPA_2),
+        existe_db=existe,
+        tamano_bytes=tam_db,
+        contadores={
+            "total_bloques_unicos": total_bloques,
+            "suma_frecuencias_uso": suma_frec,
+            "total_eventos_ingesta": total_eventos,
+            "ahorro_chars_bloques": ahorro_chars,
+        },
+    )
+
+
+def _consultar_metricas_etapa_3() -> MetricasSubsistemaEtapa7:
+    """Recolecta contadores de esqueletos fractales e instancias de la Etapa 3."""
+    existe = DB_FILE_ETAPA_3.exists()
+    tam_db = int(DB_FILE_ETAPA_3.stat().st_size) if existe else 0
+    total_esq = 0
+    suma_coincidencias = 0
+    suma_ensamblajes = 0
+    ahorro_chars = 0
+    total_instancias = 0
+
+    if existe:
+        with _LOCK_DB_ETAPA_3:
+            conn = _abrir_conexion_sqlite_etapa3()
+            try:
+                _crear_esquema_sqlite_etapa3(conn)
+                fila = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_esq,
+                        COALESCE(SUM(veces_coincidio), 0) AS suma_coinc,
+                        COALESCE(SUM(veces_ensamblado), 0) AS suma_ens,
+                        COALESCE(SUM(ahorro_chars_estimado), 0) AS ahorro_chars
+                    FROM esqueletos_fractales;
+                    """
+                ).fetchone()
+                inst_fila = conn.execute(
+                    "SELECT COUNT(*) AS total_inst FROM instancias_esqueleto;"
+                ).fetchone()
+                total_esq = int(fila["total_esq"])
+                suma_coincidencias = int(fila["suma_coinc"])
+                suma_ensamblajes = int(fila["suma_ens"])
+                ahorro_chars = int(fila["ahorro_chars"])
+                total_instancias = int(inst_fila["total_inst"])
+            finally:
+                conn.close()
+
+    return MetricasSubsistemaEtapa7(
+        etapa=3,
+        nombre="esqueletos_y_ensamblaje_fractal",
+        disponible=True,
+        archivo_db=str(DB_FILE_ETAPA_3),
+        existe_db=existe,
+        tamano_bytes=tam_db,
+        contadores={
+            "total_esqueletos_unicos": total_esq,
+            "total_instancias_registradas": total_instancias,
+            "suma_coincidencias": suma_coincidencias,
+            "suma_ensamblajes": suma_ensamblajes,
+            "ahorro_chars_esqueletos": ahorro_chars,
+        },
+    )
+
+
+def _consultar_metricas_etapa_4() -> MetricasSubsistemaEtapa7:
+    """Recolecta decisiones RACM, distribucion y promedio de ahorro de la Etapa 4."""
+    existe = DB_FILE_ETAPA_4.exists()
+    tam_db = int(DB_FILE_ETAPA_4.stat().st_size) if existe else 0
+    total_dec = 0
+    promedio_ahorro = 0.0
+    promedio_comp = 0.0
+    por_ruta: Dict[str, int] = {}
+
+    if existe:
+        with _LOCK_DB_ETAPA_4:
+            conn = _abrir_conexion_sqlite_etapa4()
+            try:
+                _crear_esquema_sqlite_etapa4(conn)
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_dec,
+                        COALESCE(AVG(ahorro_esfuerzo_pct), 0.0) AS prom_ahorro,
+                        COALESCE(AVG(puntaje_complejidad), 0.0) AS prom_comp
+                    FROM decisiones_racm;
+                    """
+                ).fetchone()
+                filas_r = conn.execute(
+                    """
+                    SELECT ruta_elegida, COUNT(*) AS cnt
+                    FROM decisiones_racm
+                    GROUP BY ruta_elegida;
+                    """
+                ).fetchall()
+                total_dec = int(agg["total_dec"])
+                promedio_ahorro = round(float(agg["prom_ahorro"]), 2)
+                promedio_comp = round(float(agg["prom_comp"]), 2)
+                por_ruta = {str(r["ruta_elegida"]): int(r["cnt"]) for r in filas_r}
+            finally:
+                conn.close()
+
+    return MetricasSubsistemaEtapa7(
+        etapa=4,
+        nombre="enrutamiento_racm",
+        disponible=True,
+        archivo_db=str(DB_FILE_ETAPA_4),
+        existe_db=existe,
+        tamano_bytes=tam_db,
+        contadores={
+            "total_decisiones_racm": total_dec,
+            "promedio_ahorro_esfuerzo_pct": promedio_ahorro,
+            "promedio_puntaje_complejidad": promedio_comp,
+            "decisiones_por_ruta": por_ruta,
+        },
+    )
+
+
+def _consultar_metricas_etapa_5() -> MetricasSubsistemaEtapa7:
+    """Recolecta lotes y fragmentos persistidos de la Etapa 5."""
+    existe = DB_FILE_ETAPA_5.exists()
+    tam_db = int(DB_FILE_ETAPA_5.stat().st_size) if existe else 0
+    total_lotes = 0
+    total_frags = 0
+    chars_lotes = 0
+
+    if existe:
+        with _LOCK_DB_ETAPA_5:
+            conn = _abrir_conexion_sqlite_etapa5()
+            try:
+                _crear_esquema_sqlite_etapa5(conn)
+                l_fila = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_lotes,
+                        COALESCE(SUM(longitud_total_chars), 0) AS chars_lotes
+                    FROM lotes_chunk_etapa5;
+                    """
+                ).fetchone()
+                f_fila = conn.execute(
+                    "SELECT COUNT(*) AS total_frags FROM fragmentos_chunk_etapa5;"
+                ).fetchone()
+                total_lotes = int(l_fila["total_lotes"])
+                chars_lotes = int(l_fila["chars_lotes"])
+                total_frags = int(f_fila["total_frags"])
+            finally:
+                conn.close()
+
+    return MetricasSubsistemaEtapa7(
+        etapa=5,
+        nombre="segmentacion_chunks_y_memoria",
+        disponible=True,
+        archivo_db=str(DB_FILE_ETAPA_5),
+        existe_db=existe,
+        tamano_bytes=tam_db,
+        contadores={
+            "total_lotes_chunk": total_lotes,
+            "total_fragmentos_guardados": total_frags,
+            "total_chars_segmentados": chars_lotes,
+        },
+    )
+
+
+def _consultar_metricas_etapa_6() -> MetricasSubsistemaEtapa7:
+    """Recolecta metricas de cache caliente y persistida de la Etapa 6."""
+    metricas_c6 = obtener_metricas_cache_etapa_6()
+    existe = DB_FILE_ETAPA_6.exists()
+    tam_db = int(DB_FILE_ETAPA_6.stat().st_size) if existe else 0
+
+    return MetricasSubsistemaEtapa7(
+        etapa=6,
+        nombre="cache_fractal_y_memoria_caliente",
+        disponible=True,
+        archivo_db=str(DB_FILE_ETAPA_6),
+        existe_db=existe,
+        tamano_bytes=tam_db,
+        contadores={
+            "entradas_en_memoria": metricas_c6.entradas_en_memoria,
+            "bytes_en_memoria": metricas_c6.bytes_en_memoria,
+            "total_entradas_sqlite": metricas_c6.total_entradas_sqlite,
+            "hits_memoria": metricas_c6.hits_memoria,
+            "hits_sqlite": metricas_c6.hits_sqlite,
+            "misses": metricas_c6.misses,
+            "tasa_acierto_pct": metricas_c6.tasa_acierto_pct,
+        },
+    )
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSOLIDACION DE TELEMETRIA DEL BLOQUE 1 (ETAPA 7)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa7() -> sqlite3.Connection:
+    """Abre conexion SQLite dedicada a telemetria consolidada en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_7),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa7(conn: sqlite3.Connection) -> None:
+    """Crea tabla e indices de instantaneas de telemetria del Bloque 1."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS telemetria_bloque1_etapa7 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            origen TEXT NOT NULL DEFAULT 'sistema',
+            etiqueta TEXT NOT NULL DEFAULT 'telemetria_etapa7',
+            estado_general_bloque TEXT NOT NULL DEFAULT 'operativo',
+            ahorro_total_chars_estimado INTEGER NOT NULL DEFAULT 0,
+            promedio_ahorro_racm_pct REAL NOT NULL DEFAULT 0.0,
+            total_operaciones_registradas INTEGER NOT NULL DEFAULT 0,
+            resumen_json TEXT NOT NULL,
+            registrado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_telemetria7_fecha
+        ON telemetria_bloque1_etapa7 (id DESC);
+        """
+    )
+    conn.commit()
+
+
+def construir_consolidado_bloque_1_etapa_7() -> ConsolidadoBloque1Etapa7:
+    """Une las metricas de las Etapas 1 a 6 en un reporte del Bloque 1."""
+    m1 = _consultar_metricas_etapa_1()
+    m2 = _consultar_metricas_etapa_2()
+    m3 = _consultar_metricas_etapa_3()
+    m4 = _consultar_metricas_etapa_4()
+    m5 = _consultar_metricas_etapa_5()
+    m6 = _consultar_metricas_etapa_6()
+
+    ahorro_chars = int(m2.contadores.get("ahorro_chars_bloques", 0)) + int(
+        m3.contadores.get("ahorro_chars_esqueletos", 0)
+    )
+    promedio_racm = float(m4.contadores.get("promedio_ahorro_esfuerzo_pct", 0.0))
+
+    total_ops = (
+        int(m2.contadores.get("total_eventos_ingesta", 0))
+        + int(m3.contadores.get("total_instancias_registradas", 0))
+        + int(m4.contadores.get("total_decisiones_racm", 0))
+        + int(m5.contadores.get("total_lotes_chunk", 0))
+        + int(m6.contadores.get("hits_memoria", 0))
+        + int(m6.contadores.get("hits_sqlite", 0))
+        + int(m6.contadores.get("misses", 0))
+    )
+
+    if not m1.disponible:
+        estado_bloque = "error_critico"
+    elif m1.contadores.get("estado_general") == "degradado":
+        estado_bloque = "degradado"
+    else:
+        estado_bloque = "operativo_bloque_1"
+
+    subsistemas_dict = {
+        "etapa_1": asdict(m1),
+        "etapa_2": asdict(m2),
+        "etapa_3": asdict(m3),
+        "etapa_4": asdict(m4),
+        "etapa_5": asdict(m5),
+        "etapa_6": asdict(m6),
+    }
+
+    return ConsolidadoBloque1Etapa7(
+        proyecto=PROYECTO_NOMBRE,
+        codigo_interno=PROYECTO_CODIGO_INTERNO,
+        version=f"0.1.0-etapa{ETAPA_SEPTIMA}",
+        etapa_actual=ETAPA_SEPTIMA,
+        bloque_actual=BLOQUE_CERRADO,
+        etapas_completadas_en_bloque=ETAPAS_POR_BLOQUE,
+        estado_general_bloque=estado_bloque,
+        generado_utc=obtener_timestamp_utc(),
+        uptime_segundos=obtener_uptime_segundos(),
+        memoria_proceso_rss_bytes=_obtener_rss_proceso_bytes(),
+        ahorro_total_chars_estimado=ahorro_chars,
+        promedio_ahorro_racm_pct=promedio_racm,
+        total_operaciones_registradas=total_ops,
+        subsistemas=subsistemas_dict,
+        siguiente_bloque={
+            "bloque": BLOQUE_CERRADO + 1,
+            "etapa_inicial": ETAPA_SEPTIMA + 1,
+            "estado": "listo_para_solicitud",
+        },
+    )
+
+
+def guardar_instantanea_telemetria_etapa_7(
+    origen: str = "sistema",
+    etiqueta: str = "consolidado_bloque1",
+) -> Dict[str, Any]:
+    """Genera el consolidado del Bloque 1 y guarda una instantanea en SQLite."""
+    consolidado = construir_consolidado_bloque_1_etapa_7()
+    consolidado_dict = asdict(consolidado)
+    origen_limpio = (str(origen or "sistema").strip() or "sistema")[:64]
+    etiqueta_limpia = (str(etiqueta or "consolidado_bloque1").strip() or "consolidado_bloque1")[:64]
+    ahora_utc = obtener_timestamp_utc()
+
+    with _LOCK_DB_ETAPA_7:
+        conn = _abrir_conexion_sqlite_etapa7()
+        try:
+            _crear_esquema_sqlite_etapa7(conn)
+            cur = conn.execute(
+                """
+                INSERT INTO telemetria_bloque1_etapa7 (
+                    origen,
+                    etiqueta,
+                    estado_general_bloque,
+                    ahorro_total_chars_estimado,
+                    promedio_ahorro_racm_pct,
+                    total_operaciones_registradas,
+                    resumen_json,
+                    registrado_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    origen_limpio,
+                    etiqueta_limpia,
+                    consolidado.estado_general_bloque,
+                    consolidado.ahorro_total_chars_estimado,
+                    consolidado.promedio_ahorro_racm_pct,
+                    consolidado.total_operaciones_registradas,
+                    json.dumps(consolidado_dict, ensure_ascii=False),
+                    ahora_utc,
+                ),
+            )
+            snapshot_id = int(cur.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+    entrada_reciente = {
+        "snapshot_id": snapshot_id,
+        "origen": origen_limpio,
+        "etiqueta": etiqueta_limpia,
+        "estado_general_bloque": consolidado.estado_general_bloque,
+        "ahorro_total_chars_estimado": consolidado.ahorro_total_chars_estimado,
+        "promedio_ahorro_racm_pct": consolidado.promedio_ahorro_racm_pct,
+        "total_operaciones_registradas": consolidado.total_operaciones_registradas,
+        "registrado_utc": ahora_utc,
+    }
+    _VENTANA_TELEMETRIA_ETAPA_7.append(entrada_reciente)
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_SEPTIMA} telemetria snapshot_id={snapshot_id} "
+            f"ops={consolidado.total_operaciones_registradas} ahorro_chars={consolidado.ahorro_total_chars_estimado}"
+        ),
+        nivel="INFO",
+        categoria="TELEMETRIA_ETAPA7",
+        metadatos=entrada_reciente,
+    )
+
+    return {
+        "snapshot_id": snapshot_id,
+        "persistido_en": str(DB_FILE_ETAPA_7),
+        "registrado_utc": ahora_utc,
+        "consolidado": consolidado_dict,
+    }
+
+
+def inicializar_base_etapa_7() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 7 y registra telemetria inicial."""
+    with _LOCK_DB_ETAPA_7:
+        conn = _abrir_conexion_sqlite_etapa7()
+        try:
+            _crear_esquema_sqlite_etapa7(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_snapshots = conn.execute(
+                "SELECT COUNT(*) FROM telemetria_bloque1_etapa7;"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    info = {
+        "etapa": ETAPA_SEPTIMA,
+        "bloque_cerrado": BLOQUE_CERRADO,
+        "archivo_db": str(DB_FILE_ETAPA_7),
+        "existe_db": DB_FILE_ETAPA_7.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_7.stat().st_size if DB_FILE_ETAPA_7.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_snapshots_guardados": int(total_snapshots),
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_SEPTIMA} telemetria-SQLite lista en {DB_FILE_ETAPA_7.name} "
+            f"(snapshots={info['total_snapshots_guardados']})."
+        ),
+        nivel="INFO",
+        categoria="TELEMETRIA_INIT_ETAPA7",
+        metadatos=info,
+    )
+    return info
+
+
+def listar_historial_telemetria_etapa_7(
+    limite: int = DEFAULT_HISTORIAL_TELEMETRIA_ETAPA_7,
+) -> Dict[str, Any]:
+    """Consulta instantaneas historicas de telemetria guardadas en SQLite."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_HISTORIAL_TELEMETRIA_ETAPA_7,
+        minimo=1,
+        maximo=MAX_HISTORIAL_TELEMETRIA_ETAPA_7,
+    )
+
+    with _LOCK_DB_ETAPA_7:
+        conn = _abrir_conexion_sqlite_etapa7()
+        try:
+            _crear_esquema_sqlite_etapa7(conn)
+            filas = conn.execute(
+                """
+                SELECT
+                    id,
+                    origen,
+                    etiqueta,
+                    estado_general_bloque,
+                    ahorro_total_chars_estimado,
+                    promedio_ahorro_racm_pct,
+                    total_operaciones_registradas,
+                    registrado_utc
+                FROM telemetria_bloque1_etapa7
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (limite_seguro,),
+            ).fetchall()
+            total_fila = conn.execute(
+                "SELECT COUNT(*) AS total FROM telemetria_bloque1_etapa7;"
+            ).fetchone()
+        finally:
+            conn.close()
+
+    registros = [
+        asdict(
+            RegistroTelemetriaSQLite(
+                id=int(f["id"]),
+                origen=str(f["origen"]),
+                etiqueta=str(f["etiqueta"]),
+                estado_general_bloque=str(f["estado_general_bloque"]),
+                ahorro_total_chars_estimado=int(f["ahorro_total_chars_estimado"]),
+                promedio_ahorro_racm_pct=float(f["promedio_ahorro_racm_pct"]),
+                total_operaciones_registradas=int(f["total_operaciones_registradas"]),
+                registrado_utc=str(f["registrado_utc"]),
+            )
+        )
+        for f in filas
+    ]
+
+    return {
+        "etapa": ETAPA_SEPTIMA,
+        "archivo_db": str(DB_FILE_ETAPA_7),
+        "limite_solicitado": limite_seguro,
+        "total_snapshots_en_base": int(total_fila["total"]),
+        "snapshots_devueltos": len(registros),
+        "snapshots": registros,
+    }
+
+
+ESTADO_ETAPA_7: Dict[str, Any] = inicializar_base_etapa_7()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 7
+# ==============================================================================
+
+@app.route("/etapa-7", methods=["GET"])
+def ruta_etapa_7():
+    """Devuelve estado y resumen consolidado de cierre del Bloque 1 (Etapas 1-7)."""
+    consolidado = construir_consolidado_bloque_1_etapa_7()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEPTIMA,
+            "bloque": BLOQUE_CERRADO,
+            "consolidado": asdict(consolidado),
+            "ventana_reciente": list(_VENTANA_TELEMETRIA_ETAPA_7)[-15:],
+            "rutas_etapa_7": [
+                "/etapa-7",
+                "/etapa-7/telemetria",
+                "/etapa-7/consolidar",
+                "/etapa-7/historial",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-7/telemetria", methods=["GET"])
+def ruta_telemetria_etapa_7():
+    """Retorna telemetria detallada de las Etapas 1 a 6 sin escribir en BD."""
+    consolidado = construir_consolidado_bloque_1_etapa_7()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEPTIMA,
+            "persistido": False,
+            "telemetria": asdict(consolidado),
+        }
+    )
+
+
+@app.route("/etapa-7/consolidar", methods=["POST", "GET"])
+def ruta_consolidar_etapa_7():
+    """Genera y persiste una instantanea de telemetria del Bloque 1 en SQLite."""
+    origen = "api"
+    etiqueta = "consolidado_bloque1"
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "consolidado_bloque1"))
+    else:
+        origen = str(request.args.get("origen", "query"))
+        etiqueta = str(request.args.get("etiqueta", "consolidado_bloque1"))
+
+    guardado = guardar_instantanea_telemetria_etapa_7(
+        origen=origen,
+        etiqueta=etiqueta,
+    )
+    escribir_auditoria(
+        accion="CONSOLIDACION_BLOQUE1_ETAPA7",
+        detalle=(
+            f"Snapshot_id={guardado['snapshot_id']}, "
+            f"ops={guardado['consolidado'].get('total_operaciones_registradas')}, "
+            f"ahorro_chars={guardado['consolidado'].get('ahorro_total_chars_estimado')}"
+        ),
+        metadatos={
+            "snapshot_id": guardado["snapshot_id"],
+            "origen": origen,
+        },
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEPTIMA,
+            "persistido": True,
+            "resultado": guardado,
+        }
+    )
+
+
+@app.route("/etapa-7/historial", methods=["GET"])
+def ruta_historial_etapa_7():
+    """Lista las instantaneas historicas de telemetria de la Etapa 7."""
+    limite = request.args.get("limite", str(DEFAULT_HISTORIAL_TELEMETRIA_ETAPA_7))
+    listado = listar_historial_telemetria_etapa_7(limite=limite)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEPTIMA,
+            "consulta": listado,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
