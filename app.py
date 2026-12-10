@@ -2663,6 +2663,770 @@ def ruta_esqueletos_etapa_3():
             "consulta": listado,
         }
     )
+from collections import Counter
+import math
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 4: ENRUTAMIENTO RACM (COSTO / ESFUERZO ADAPTATIVO)
+# ==============================================================================
+# Modulo de la Etapa 4 del motor C-Pro-Fractal.
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Evaluar cada entrada entrante (texto, bloque o esqueleto) y estimar
+#      su complejidad estructural, longitud y carga de computo potencial.
+#   2. Ejecutar el enrutamiento adaptativo por costo/esfuerzo (RACM) para
+#      decidir la ruta optima:
+#        - RUTA_CERO_RECOMPUTO: coincidencia exacta o canonica ya resuelta.
+#        - RUTA_ENSAMBLAJE_FRACTAL: esqueleto conocido; solo se inyectan
+#          variables y se ahorra reprocesamiento estructural.
+#        - RUTA_ABSTRACCION_NUEVA: patron nuevo; se extrae esqueleto, se
+#          persiste en memoria fractal y se aprende para futuras entradas.
+#        - RUTA_CHUNK_LIGERO: entrada extensa o densa; se segmenta en trozos
+#          manejables para proteger memoria (ideal para instancias de 512 MB).
+#   3. Registrar decisiones de enrutamiento en SQLite (`decisiones_racm`) y
+#      calcular metricas de ahorro de esfuerzo/computo acumulado.
+#   4. Exponer rutas HTTP `/etapa-4`, `/etapa-4/enrutar`, `/etapa-4/decisiones`
+#      y `/etapa-4/simular-lote` integradas con etapas 1, 2 y 3.
+# ==============================================================================
+
+ETAPA_CUARTA: int = 4
+DB_FILE_ETAPA_4: Path = DATA_DIR / "c_pro_fractal_etapa4.sqlite3"
+MAX_DECISIONES_CONSULTA: int = 200
+DEFAULT_DECISIONES_CONSULTA: int = 25
+MAX_LOTE_ENTRADAS: int = 50
+UMBRAL_CHARS_CHUNK_LIGERO: int = 4_000
+TAMANO_CHUNK_RECOMENDADO: int = 1_500
+
+RUTA_CERO_RECOMPUTO: str = "RUTA_CERO_RECOMPUTO"
+RUTA_ENSAMBLAJE_FRACTAL: str = "RUTA_ENSAMBLAJE_FRACTAL"
+RUTA_ABSTRACCION_NUEVA: str = "RUTA_ABSTRACCION_NUEVA"
+RUTA_CHUNK_LIGERO: str = "RUTA_CHUNK_LIGERO"
+
+_LOCK_DB_ETAPA_4 = threading.RLock()
+
+
+@dataclass
+class EvaluacionEsfuerzoEntrada:
+    longitud_chars: int
+    longitud_canonica: int
+    total_palabras: int
+    palabras_unicas: int
+    densidad_lexica: float
+    total_variables_detectadas: int
+    proporcion_variables: float
+    puntaje_complejidad: float
+    es_entrada_extensa: bool
+    chunks_sugeridos: int
+    costo_bruto_estimado: float
+    costo_enrutado_estimado: float
+    ahorro_esfuerzo_porcentaje: float
+
+
+@dataclass
+class DecisionEnrutamientoRACM:
+    ruta_elegida: str
+    motivo: str
+    prioridad: int
+    confianza: float
+    coincidio_canonico_etapa2: bool
+    coincidio_esqueleto_etapa3: bool
+    bloque_id_etapa2: Optional[int]
+    esqueleto_id_etapa3: Optional[int]
+    huella_canonica: str
+    huella_esqueleto: str
+    evaluacion: Dict[str, Any]
+    persistido_en: str
+    decision_id: int = 0
+    registrado_utc: str = ""
+
+
+@dataclass
+class RegistroDecisionSQLite:
+    id: int
+    ruta_elegida: str
+    motivo: str
+    prioridad: int
+    confianza: float
+    origen: str
+    etiqueta: str
+    huella_canonica: str
+    huella_esqueleto: str
+    longitud_chars: int
+    puntaje_complejidad: float
+    ahorro_esfuerzo_pct: float
+    registrado_utc: str
+
+
+# ==============================================================================
+# EVALUACION DE COMPLEJIDAD Y COSTO / ESFUERZO (RACM)
+# ==============================================================================
+
+def _calcular_densidad_lexica(texto_canonico: str) -> Tuple[int, int, float]:
+    """Calcula total de palabras, palabras unicas y relacion unicidad/total."""
+    if not texto_canonico:
+        return 0, 0, 0.0
+    tokens = [tok for tok in texto_canonico.replace("\n", " ").split(" ") if tok.strip()]
+    total = len(tokens)
+    if total == 0:
+        return 0, 0, 0.0
+    unicas = len(set(tokens))
+    densidad = round(min(1.0, max(0.0, unicas / total)), 4)
+    return total, unicas, densidad
+
+
+def _estimar_chunks_necesarios(longitud_chars: int) -> int:
+    """Estima la cantidad de fragmentos seguros para evitar picos de memoria."""
+    if longitud_chars <= UMBRAL_CHARS_CHUNK_LIGERO:
+        return 1
+    return max(2, int(math.ceil(longitud_chars / float(TAMANO_CHUNK_RECOMENDADO))))
+
+
+def evaluar_esfuerzo_entrada(
+    texto_crudo: Any,
+    extraccion: Optional[ResultadoExtraccionEsqueleto] = None,
+    coincidio_canonico: bool = False,
+    coincidio_esqueleto: bool = False,
+) -> EvaluacionEsfuerzoEntrada:
+    """Calcula metricas de esfuerzo bruto vs esfuerzo enrutado por RACM."""
+    norm = analizar_y_normalizar_texto(texto_crudo)
+    ext = extraccion if extraccion is not None else extraer_esqueleto_y_variables(norm.texto_limpio)
+
+    total_palabras, palabras_unicas, densidad = _calcular_densidad_lexica(norm.texto_canonico)
+    long_chars = norm.longitud_original
+    long_canon = norm.longitud_canonica
+    total_vars = ext.total_variables
+
+    proporcion_vars = round(
+        min(1.0, (total_vars / max(1, total_palabras))) if total_palabras > 0 else 0.0,
+        4,
+    )
+    es_extensa = long_chars > UMBRAL_CHARS_CHUNK_LIGERO
+    chunks_sugeridos = _estimar_chunks_necesarios(long_chars)
+
+    # Puntaje de complejidad normalizado entre 0.0 y 100.0
+    factor_longitud = min(40.0, (long_canon / 250.0) * 10.0)
+    factor_lexico = densidad * 25.0
+    factor_variables = min(20.0, total_vars * 2.5)
+    factor_extension = 15.0 if es_extensa else 0.0
+    puntaje = round(
+        min(100.0, max(1.0, factor_longitud + factor_lexico + factor_variables + factor_extension)),
+        2,
+    )
+
+    # Costo bruto simulado (unidades arbitrarias de esfuerzo de procesamiento)
+    costo_bruto = round(max(1.0, (long_canon / 100.0) + (total_vars * 0.75) + (chunks_sugeridos * 1.2)), 3)
+
+    if coincidio_canonico:
+        factor_ahorro = 0.92
+    elif coincidio_esqueleto:
+        factor_ahorro = 0.72
+    elif es_extensa:
+        factor_ahorro = 0.35
+    else:
+        factor_ahorro = 0.15
+
+    costo_enrutado = round(max(0.05, costo_bruto * (1.0 - factor_ahorro)), 3)
+    ahorro_pct = round(
+        max(0.0, min(99.0, ((costo_bruto - costo_enrutado) / costo_bruto) * 100.0)),
+        2,
+    )
+
+    return EvaluacionEsfuerzoEntrada(
+        longitud_chars=long_chars,
+        longitud_canonica=long_canon,
+        total_palabras=total_palabras,
+        palabras_unicas=palabras_unicas,
+        densidad_lexica=densidad,
+        total_variables_detectadas=total_vars,
+        proporcion_variables=proporcion_vars,
+        puntaje_complejidad=puntaje,
+        es_entrada_extensa=es_extensa,
+        chunks_sugeridos=chunks_sugeridos,
+        costo_bruto_estimado=costo_bruto,
+        costo_enrutado_estimado=costo_enrutado,
+        ahorro_esfuerzo_porcentaje=ahorro_pct,
+    )
+
+
+def _consultar_coincidencia_canonica_etapa2(huella_canonica: str) -> Optional[int]:
+    """Verifica si una huella canonica ya existe en la base de la Etapa 2."""
+    if not huella_canonica or not DB_FILE_ETAPA_2.exists():
+        return None
+    with _LOCK_DB_ETAPA_2:
+        conn = _abrir_conexion_sqlite_etapa2()
+        try:
+            _crear_esquema_sqlite_etapa2(conn)
+            fila = conn.execute(
+                "SELECT id FROM bloques_memoria WHERE huella_canonica = ? LIMIT 1;",
+                (huella_canonica,),
+            ).fetchone()
+            return int(fila["id"]) if fila is not None else None
+        finally:
+            conn.close()
+
+
+def _consultar_coincidencia_esqueleto_etapa3(huella_esqueleto: str) -> Optional[int]:
+    """Verifica si una huella de esqueleto ya existe en la base de la Etapa 3."""
+    if not huella_esqueleto or not DB_FILE_ETAPA_3.exists():
+        return None
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            fila = conn.execute(
+                "SELECT id FROM esqueletos_fractales WHERE huella_esqueleto = ? LIMIT 1;",
+                (huella_esqueleto,),
+            ).fetchone()
+            return int(fila["id"]) if fila is not None else None
+        finally:
+            conn.close()
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSULTA DE DECISIONES RACM EN SQLITE (ETAPA 4)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa4() -> sqlite3.Connection:
+    """Abre una conexion SQLite dedicada a decisiones RACM en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_4),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa4(conn: sqlite3.Connection) -> None:
+    """Crea tabla e indices para registrar decisiones de enrutamiento RACM."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS decisiones_racm (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ruta_elegida TEXT NOT NULL,
+            motivo TEXT NOT NULL,
+            prioridad INTEGER NOT NULL DEFAULT 1,
+            confianza REAL NOT NULL DEFAULT 0.5,
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'enrutamiento_etapa4',
+            huella_canonica TEXT NOT NULL,
+            huella_esqueleto TEXT NOT NULL,
+            longitud_chars INTEGER NOT NULL DEFAULT 0,
+            puntaje_complejidad REAL NOT NULL DEFAULT 0.0,
+            ahorro_esfuerzo_pct REAL NOT NULL DEFAULT 0.0,
+            payload_json TEXT NOT NULL,
+            registrado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_decisiones_ruta
+        ON decisiones_racm (ruta_elegida, id DESC);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_decisiones_huella_canonica
+        ON decisiones_racm (huella_canonica);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_4() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 4 y devuelve su resumen."""
+    with _LOCK_DB_ETAPA_4:
+        conn = _abrir_conexion_sqlite_etapa4()
+        try:
+            _crear_esquema_sqlite_etapa4(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_decisiones = conn.execute(
+                "SELECT COUNT(*) FROM decisiones_racm;"
+            ).fetchone()[0]
+            filas_rutas = conn.execute(
+                """
+                SELECT ruta_elegida, COUNT(*) AS cantidad
+                FROM decisiones_racm
+                GROUP BY ruta_elegida;
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+    conteo_rutas = {str(f["ruta_elegida"]): int(f["cantidad"]) for f in filas_rutas}
+    info = {
+        "etapa": ETAPA_CUARTA,
+        "archivo_db": str(DB_FILE_ETAPA_4),
+        "existe_db": DB_FILE_ETAPA_4.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_4.stat().st_size if DB_FILE_ETAPA_4.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_decisiones_registradas": int(total_decisiones),
+        "conteo_por_ruta": conteo_rutas,
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_CUARTA} RACM SQLite lista en {DB_FILE_ETAPA_4.name} "
+            f"(decisiones={info['total_decisiones_registradas']})."
+        ),
+        nivel="INFO",
+        categoria="RACM_ETAPA4",
+        metadatos=info,
+    )
+    return info
+
+
+def enrutar_entrada_racm(
+    texto_crudo: Any,
+    origen: str = "general",
+    etiqueta: str = "enrutamiento_etapa4",
+    persistir_en_etapas_previas: bool = True,
+) -> DecisionEnrutamientoRACM:
+    """Evalua una entrada, elige la ruta RACM optima y persiste la decision."""
+    norm = analizar_y_normalizar_texto(texto_crudo)
+    ext = extraer_esqueleto_y_variables(norm.texto_limpio)
+
+    bloque_id = _consultar_coincidencia_canonica_etapa2(norm.huella_canonica)
+    esqueleto_id = _consultar_coincidencia_esqueleto_etapa3(ext.huella_esqueleto)
+
+    coincidio_canonico = bloque_id is not None
+    coincidio_esqueleto = esqueleto_id is not None
+
+    evaluacion = evaluar_esfuerzo_entrada(
+        texto_crudo=norm.texto_limpio,
+        extraccion=ext,
+        coincidio_canonico=coincidio_canonico,
+        coincidio_esqueleto=coincidio_esqueleto,
+    )
+
+    if coincidio_canonico:
+        ruta_elegida = RUTA_CERO_RECOMPUTO
+        motivo = "Contenido canonico ya registrado en memoria; se evita reprocesar."
+        prioridad = 1
+        confianza = 0.99
+    elif coincidio_esqueleto:
+        ruta_elegida = RUTA_ENSAMBLAJE_FRACTAL
+        motivo = "Esqueleto fractal coincidente; se reutiliza plantilla e inyectan variables."
+        prioridad = 2
+        confianza = 0.93
+    elif evaluacion.es_entrada_extensa:
+        ruta_elegida = RUTA_CHUNK_LIGERO
+        motivo = (
+            f"Entrada extensa ({evaluacion.longitud_chars} chars); se recomienda fragmentar en "
+            f"{evaluacion.chunks_sugeridos} chunks para proteger memoria."
+        )
+        prioridad = 3
+        confianza = 0.87
+    else:
+        ruta_elegida = RUTA_ABSTRACCION_NUEVA
+        motivo = "Patron nuevo de tamano ligero; se abstrae esqueleto y guarda en memoria."
+        prioridad = 4
+        confianza = 0.85
+
+    if persistir_en_etapas_previas and norm.texto_canonico:
+        if ruta_elegida == RUTA_CERO_RECOMPUTO:
+            res_ing = ingestar_texto_en_sqlite_etapa_2(
+                texto_crudo=norm.texto_limpio,
+                origen=origen,
+                etiqueta=etiqueta,
+            )
+            bloque_id = res_ing.bloque_id
+        elif ruta_elegida == RUTA_ENSAMBLAJE_FRACTAL:
+            res_esq = registrar_extraccion_esqueleto_etapa_3(
+                texto_crudo=norm.texto_limpio,
+                origen=origen,
+                etiqueta=etiqueta,
+            )
+            esqueleto_id = res_esq.esqueleto_id
+        elif ruta_elegida == RUTA_ABSTRACCION_NUEVA:
+            res_ing = ingestar_texto_en_sqlite_etapa_2(
+                texto_crudo=norm.texto_limpio,
+                origen=origen,
+                etiqueta=etiqueta,
+            )
+            res_esq = registrar_extraccion_esqueleto_etapa_3(
+                texto_crudo=norm.texto_limpio,
+                origen=origen,
+                etiqueta=etiqueta,
+            )
+            bloque_id = res_ing.bloque_id
+            esqueleto_id = res_esq.esqueleto_id
+
+    ahora_utc = obtener_timestamp_utc()
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "enrutamiento_etapa4").strip() or "enrutamiento_etapa4")[:64]
+
+    eval_dict = asdict(evaluacion)
+    payload_resumen = {
+        "ruta_elegida": ruta_elegida,
+        "motivo": motivo,
+        "prioridad": prioridad,
+        "confianza": confianza,
+        "coincidio_canonico_etapa2": coincidio_canonico,
+        "coincidio_esqueleto_etapa3": coincidio_esqueleto,
+        "bloque_id_etapa2": bloque_id,
+        "esqueleto_id_etapa3": esqueleto_id,
+        "huella_canonica": norm.huella_canonica,
+        "huella_esqueleto": ext.huella_esqueleto,
+        "evaluacion": eval_dict,
+    }
+
+    with _LOCK_DB_ETAPA_4:
+        conn = _abrir_conexion_sqlite_etapa4()
+        try:
+            _crear_esquema_sqlite_etapa4(conn)
+            cur = conn.execute(
+                """
+                INSERT INTO decisiones_racm (
+                    ruta_elegida,
+                    motivo,
+                    prioridad,
+                    confianza,
+                    origen,
+                    etiqueta,
+                    huella_canonica,
+                    huella_esqueleto,
+                    longitud_chars,
+                    puntaje_complejidad,
+                    ahorro_esfuerzo_pct,
+                    payload_json,
+                    registrado_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    ruta_elegida,
+                    motivo,
+                    prioridad,
+                    confianza,
+                    origen_limpio,
+                    etiqueta_limpia,
+                    norm.huella_canonica,
+                    ext.huella_esqueleto,
+                    evaluacion.longitud_chars,
+                    evaluacion.puntaje_complejidad,
+                    evaluacion.ahorro_esfuerzo_porcentaje,
+                    json.dumps(payload_resumen, ensure_ascii=False),
+                    ahora_utc,
+                ),
+            )
+            decision_id = int(cur.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+    escribir_evento_log(
+        mensaje=(
+            f"RACM Etapa 4 ruta='{ruta_elegida}' decision_id={decision_id} "
+            f"ahorro={evaluacion.ahorro_esfuerzo_porcentaje}% puntaje={evaluacion.puntaje_complejidad}"
+        ),
+        nivel="INFO",
+        categoria="RACM_DECISION",
+        metadatos={
+            "decision_id": decision_id,
+            "ruta_elegida": ruta_elegida,
+            "ahorro_pct": evaluacion.ahorro_esfuerzo_porcentaje,
+        },
+    )
+
+    return DecisionEnrutamientoRACM(
+        ruta_elegida=ruta_elegida,
+        motivo=motivo,
+        prioridad=prioridad,
+        confianza=confianza,
+        coincidio_canonico_etapa2=coincidio_canonico,
+        coincidio_esqueleto_etapa3=coincidio_esqueleto,
+        bloque_id_etapa2=bloque_id,
+        esqueleto_id_etapa3=esqueleto_id,
+        huella_canonica=norm.huella_canonica,
+        huella_esqueleto=ext.huella_esqueleto,
+        evaluacion=eval_dict,
+        persistido_en=str(DB_FILE_ETAPA_4),
+        decision_id=decision_id,
+        registrado_utc=ahora_utc,
+    )
+
+
+def listar_decisiones_racm_etapa_4(
+    limite: int = DEFAULT_DECISIONES_CONSULTA,
+    ruta_filtro: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lista decisiones RACM registradas y calcula promedios de ahorro."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_DECISIONES_CONSULTA,
+        minimo=1,
+        maximo=MAX_DECISIONES_CONSULTA,
+    )
+    ruta_limpia = str(ruta_filtro).strip().upper() if ruta_filtro else ""
+
+    with _LOCK_DB_ETAPA_4:
+        conn = _abrir_conexion_sqlite_etapa4()
+        try:
+            _crear_esquema_sqlite_etapa4(conn)
+            if ruta_limpia:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM decisiones_racm
+                    WHERE ruta_elegida = ?
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (ruta_limpia, limite_seguro),
+                ).fetchall()
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        COALESCE(AVG(ahorro_esfuerzo_pct), 0.0) AS promedio_ahorro_pct,
+                        COALESCE(AVG(puntaje_complejidad), 0.0) AS promedio_complejidad
+                    FROM decisiones_racm
+                    WHERE ruta_elegida = ?;
+                    """,
+                    (ruta_limpia,),
+                ).fetchone()
+            else:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM decisiones_racm
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (limite_seguro,),
+                ).fetchall()
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        COALESCE(AVG(ahorro_esfuerzo_pct), 0.0) AS promedio_ahorro_pct,
+                        COALESCE(AVG(puntaje_complejidad), 0.0) AS promedio_complejidad
+                    FROM decisiones_racm;
+                    """,
+                ).fetchone()
+        finally:
+            conn.close()
+
+    registros = [
+        asdict(
+            RegistroDecisionSQLite(
+                id=int(f["id"]),
+                ruta_elegida=str(f["ruta_elegida"]),
+                motivo=str(f["motivo"]),
+                prioridad=int(f["prioridad"]),
+                confianza=float(f["confianza"]),
+                origen=str(f["origen"]),
+                etiqueta=str(f["etiqueta"]),
+                huella_canonica=str(f["huella_canonica"]),
+                huella_esqueleto=str(f["huella_esqueleto"]),
+                longitud_chars=int(f["longitud_chars"]),
+                puntaje_complejidad=float(f["puntaje_complejidad"]),
+                ahorro_esfuerzo_pct=float(f["ahorro_esfuerzo_pct"]),
+                registrado_utc=str(f["registrado_utc"]),
+            )
+        )
+        for f in filas
+    ]
+
+    distribucion = dict(Counter(r["ruta_elegida"] for r in registros))
+    return {
+        "etapa": ETAPA_CUARTA,
+        "archivo_db": str(DB_FILE_ETAPA_4),
+        "filtro_ruta": ruta_limpia or None,
+        "limite_solicitado": limite_seguro,
+        "total_decisiones_en_base": int(agg["total"]),
+        "promedio_ahorro_esfuerzo_pct": round(float(agg["promedio_ahorro_pct"]), 2),
+        "promedio_puntaje_complejidad": round(float(agg["promedio_complejidad"]), 2),
+        "distribucion_en_muestra": distribucion,
+        "decisiones_devueltas": len(registros),
+        "decisiones": registros,
+    }
+
+
+ESTADO_ETAPA_4: Dict[str, Any] = inicializar_base_etapa_4()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 4
+# ==============================================================================
+
+@app.route("/etapa-4", methods=["GET"])
+def ruta_etapa_4():
+    """Devuelve estado y metricas generales del motor de enrutamiento RACM."""
+    info = inicializar_base_etapa_4()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_CUARTA,
+            "racm": info,
+            "rutas_disponibles_racm": [
+                RUTA_CERO_RECOMPUTO,
+                RUTA_ENSAMBLAJE_FRACTAL,
+                RUTA_ABSTRACCION_NUEVA,
+                RUTA_CHUNK_LIGERO,
+            ],
+            "rutas_etapa_4": [
+                "/etapa-4",
+                "/etapa-4/enrutar",
+                "/etapa-4/decisiones",
+                "/etapa-4/simular-lote",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-4/enrutar", methods=["POST", "GET"])
+def ruta_enrutar_etapa_4():
+    """Evalua una entrada y selecciona la ruta optima bajo el criterio RACM."""
+    texto = ""
+    origen = "api"
+    etiqueta = "enrutamiento_etapa4"
+    persistir_previas = True
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "enrutamiento_etapa4"))
+            if "persistir_previas" in datos:
+                persistir_previas = bool(datos.get("persistir_previas"))
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+            origen = str(request.form.get("origen", "form"))
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+        origen = str(request.args.get("origen", "query"))
+        persistir_previas = str(request.args.get("persistir_previas", "1")).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+
+    if not str(texto or "").strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_CUARTA,
+                "mensaje": "Debes enviar un campo 'texto' no vacio para enrutar.",
+            },
+            codigo_http=400,
+        )
+
+    decision = enrutar_entrada_racm(
+        texto_crudo=texto,
+        origen=origen,
+        etiqueta=etiqueta,
+        persistir_en_etapas_previas=persistir_previas,
+    )
+    escribir_auditoria(
+        accion="ENRUTAMIENTO_RACM_ETAPA4",
+        detalle=(
+            f"Decision_id={decision.decision_id}, ruta={decision.ruta_elegida}, "
+            f"ahorro={decision.evaluacion.get('ahorro_esfuerzo_porcentaje')}%"
+        ),
+        metadatos={
+            "decision_id": decision.decision_id,
+            "ruta_elegida": decision.ruta_elegida,
+        },
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_CUARTA,
+            "decision": asdict(decision),
+        }
+    )
+
+
+@app.route("/etapa-4/decisiones", methods=["GET"])
+def ruta_decisiones_etapa_4():
+    """Consulta el historial de decisiones RACM y sus promedios de ahorro."""
+    limite = request.args.get("limite", str(DEFAULT_DECISIONES_CONSULTA))
+    ruta = request.args.get("ruta")
+    listado = listar_decisiones_racm_etapa_4(limite=limite, ruta_filtro=ruta)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_CUARTA,
+            "consulta": listado,
+        }
+    )
+
+
+@app.route("/etapa-4/simular-lote", methods=["POST"])
+def ruta_simular_lote_etapa_4():
+    """Enruta una lista de textos en lote y resume el ahorro agregado."""
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict) or not isinstance(datos.get("textos"), list):
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_CUARTA,
+                "mensaje": "Debes enviar un JSON con la clave 'textos' como lista.",
+            },
+            codigo_http=400,
+        )
+
+    textos_raw = datos.get("textos", [])[:MAX_LOTE_ENTRADAS]
+    origen = str(datos.get("origen", "lote_racm"))
+    etiqueta = str(datos.get("etiqueta", "simulacion_lote_etapa4"))
+
+    resultados: List[Dict[str, Any]] = []
+    ahorros: List[float] = []
+    costos_brutos: List[float] = []
+    costos_enrutados: List[float] = []
+
+    for item in textos_raw:
+        if not str(item or "").strip():
+            continue
+        dec = enrutar_entrada_racm(
+            texto_crudo=item,
+            origen=origen,
+            etiqueta=etiqueta,
+            persistir_en_etapas_previas=True,
+        )
+        resultados.append(asdict(dec))
+        ahorros.append(float(dec.evaluacion.get("ahorro_esfuerzo_porcentaje", 0.0)))
+        costos_brutos.append(float(dec.evaluacion.get("costo_bruto_estimado", 0.0)))
+        costos_enrutados.append(float(dec.evaluacion.get("costo_enrutado_estimado", 0.0)))
+
+    total_bruto = round(sum(costos_brutos), 3)
+    total_enrutado = round(sum(costos_enrutados), 3)
+    ahorro_global_pct = (
+        round(max(0.0, ((total_bruto - total_enrutado) / total_bruto) * 100.0), 2)
+        if total_bruto > 0
+        else 0.0
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_CUARTA,
+            "total_procesados": len(resultados),
+            "costo_bruto_total": total_bruto,
+            "costo_enrutado_total": total_enrutado,
+            "ahorro_global_estimado_pct": ahorro_global_pct,
+            "promedio_ahorro_item_pct": round(sum(ahorros) / len(ahorros), 2) if ahorros else 0.0,
+            "resultados": resultados,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
