@@ -4243,6 +4243,1011 @@ def ruta_lotes_etapa_5():
             "consulta": listado,
         }
     )
+from collections import deque
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 6: CACHE FRACTAL DE RESULTADOS Y MEMORIA CALIENTE
+# ==============================================================================
+# Modulo de la Etapa 6 del motor C-Pro-Fractal.
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Mantener una cache en memoria (LRU/TTL ligero) para respuestas o
+#      resultados de esqueletos/bloques calientes sin golpear SQLite cada vez,
+#      cuidando el limite de entradas y bytes en instancias ligeras.
+#   2. Persistir entradas de cache promocionadas en SQLite (`cache_fractal_etapa6`)
+#      con contador de aciertos (hits), fallos (misses), TTL y huella de
+#      verificacion para supervivencia ante reinicios.
+#   3. Soportar promocion automatica desde bloques (Etapa 2) o esqueletos
+#      (Etapa 3), invalidacion puntual o por prefijo/origen, y depuracion de
+#      entradas expiradas.
+#   4. Calcular tasa de acierto (hit rate), ahorro estimado de latencia/computo
+#      y estado de memoria en tiempo real.
+#   5. Exponer rutas HTTP `/etapa-6`, `/etapa-6/guardar`, `/etapa-6/consultar`,
+#      `/etapa-6/invalidar` y `/etapa-6/promover` integradas con el log y
+#      auditoria base.
+# ==============================================================================
+
+ETAPA_SEXTA: int = 6
+DB_FILE_ETAPA_6: Path = DATA_DIR / "c_pro_fractal_etapa6.sqlite3"
+
+MAX_ENTRADAS_CACHE_MEMORIA: int = 256
+MAX_BYTES_CACHE_MEMORIA: int = 2 * 1024 * 1024
+TTL_CACHE_SEGUNDOS_POR_DEFECTO: int = 3600
+TTL_CACHE_MINIMO: int = 10
+TTL_CACHE_MAXIMO: int = 86_400 * 7
+MAX_CACHE_CONSULTA: int = 200
+DEFAULT_CACHE_CONSULTA: int = 25
+
+_LOCK_CACHE_ETAPA_6 = threading.RLock()
+_LOCK_DB_ETAPA_6 = threading.RLock()
+_MEMORIA_CALIENTE_ETAPA_6: Dict[str, Dict[str, Any]] = {}
+_ORDEN_LRU_ETAPA_6: deque = deque()
+_ESTADISTICAS_CACHE_MEM: Dict[str, int] = {
+    "hits_memoria": 0,
+    "hits_sqlite": 0,
+    "misses": 0,
+    "inserciones": 0,
+    "invalidaciones": 0,
+    "expiraciones": 0,
+    "evicciones_lru": 0,
+}
+
+
+@dataclass
+class EntradaCacheFractal:
+    clave: str
+    huella_canonica: str
+    huella_esqueleto: str
+    origen: str
+    etiqueta: str
+    valor_texto: str
+    metadatos: Dict[str, Any]
+    tamano_bytes: int
+    ttl_segundos: int
+    creado_utc: str
+    expira_utc: str
+    expira_epoch: float
+    ultimo_acceso_utc: str
+    hits: int = 0
+
+
+@dataclass
+class ResultadoConsultaCache:
+    encontrado: bool
+    capa_origen: str
+    expirado: bool
+    clave: str
+    hits_actuales: int
+    entrada: Optional[Dict[str, Any]]
+    consultado_utc: str
+
+
+@dataclass
+class ResumenMetricasCache:
+    etapa: int
+    archivo_db: str
+    entradas_en_memoria: int
+    max_entradas_memoria: int
+    bytes_en_memoria: int
+    max_bytes_memoria: int
+    total_entradas_sqlite: int
+    hits_memoria: int
+    hits_sqlite: int
+    misses: int
+    tasa_acierto_pct: float
+    inserciones: int
+    invalidaciones: int
+    expiraciones: int
+    evicciones_lru: int
+    generado_utc: str
+
+
+# ==============================================================================
+# UTILIDADES DE TIEMPO Y TAMANO PARA CACHE FRACTAL
+# ==============================================================================
+
+def _epoch_ahora() -> float:
+    """Retorna timestamp epoch actual en segundos flotantes."""
+    return time.time()
+
+
+def _epoch_a_iso_utc(epoch_val: float) -> str:
+    """Convierte un timestamp epoch a formato ISO-8601 UTC."""
+    return datetime.fromtimestamp(max(0.0, float(epoch_val)), tz=timezone.utc).isoformat()
+
+
+def _estimar_bytes_entrada(clave: str, valor_texto: str, metadatos: Dict[str, Any]) -> int:
+    """Calcula una estimacion segura de bytes ocupados por una entrada de cache."""
+    try:
+        meta_str = json.dumps(metadatos or {}, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        meta_str = "{}"
+    total = (
+        len(clave.encode("utf-8"))
+        + len(valor_texto.encode("utf-8"))
+        + len(meta_str.encode("utf-8"))
+        + 128
+    )
+    return max(128, int(total))
+
+
+def _bytes_totales_memoria_cache() -> int:
+    """Suma los bytes estimados de todas las entradas vigentes en RAM."""
+    return sum(int(item.get("tamano_bytes", 0)) for item in _MEMORIA_CALIENTE_ETAPA_6.values())
+
+
+def _construir_clave_cache(
+    clave_o_texto: Any,
+    huella_canonica: Optional[str] = None,
+    huella_esqueleto: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Genera clave normalizada y huellas asociadas para la cache fractal."""
+    raw = str(clave_o_texto or "").strip()
+    norm = analizar_y_normalizar_texto(raw)
+    ext = extraer_esqueleto_y_variables(norm.texto_limpio)
+
+    h_canon = str(huella_canonica or norm.huella_canonica).strip().lower()
+    h_esq = str(huella_esqueleto or ext.huella_esqueleto).strip().lower()
+
+    if raw.startswith("cpf_cache:") and len(raw) > 12:
+        clave_final = raw[:128]
+    elif norm.texto_canonico:
+        clave_final = f"cpf_cache:{h_canon[:24]}:{h_esq[:12]}"
+    else:
+        clave_final = f"cpf_cache:{calcular_sha256_texto(raw)[:24]}"
+
+    return clave_final, h_canon, h_esq
+
+
+# ==============================================================================
+# PERSISTENCIA SQLITE DE CACHE FRACTAL (ETAPA 6)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa6() -> sqlite3.Connection:
+    """Abre conexion SQLite dedicada a cache fractal en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_6),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa6(conn: sqlite3.Connection) -> None:
+    """Crea tabla e indices de cache fractal persistente en SQLite."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cache_fractal_etapa6 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            clave TEXT NOT NULL UNIQUE,
+            huella_canonica TEXT NOT NULL DEFAULT '',
+            huella_esqueleto TEXT NOT NULL DEFAULT '',
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'cache_etapa6',
+            valor_texto TEXT NOT NULL,
+            metadatos_json TEXT NOT NULL DEFAULT '{}',
+            tamano_bytes INTEGER NOT NULL DEFAULT 0,
+            ttl_segundos INTEGER NOT NULL DEFAULT 3600,
+            expira_epoch REAL NOT NULL DEFAULT 0.0,
+            hits INTEGER NOT NULL DEFAULT 0,
+            creado_utc TEXT NOT NULL,
+            expira_utc TEXT NOT NULL,
+            ultimo_acceso_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_cache6_clave
+        ON cache_fractal_etapa6 (clave);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_cache6_expira
+        ON cache_fractal_etapa6 (expira_epoch);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_cache6_origen
+        ON cache_fractal_etapa6 (origen, hits DESC);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_6() -> Dict[str, Any]:
+    """Inicializa base SQLite de cache fractal y limpia entradas expiradas."""
+    depuracion = depurar_expiradas_etapa_6()
+    with _LOCK_DB_ETAPA_6:
+        conn = _abrir_conexion_sqlite_etapa6()
+        try:
+            _crear_esquema_sqlite_etapa6(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_sqlite = conn.execute(
+                "SELECT COUNT(*) FROM cache_fractal_etapa6;"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    with _LOCK_CACHE_ETAPA_6:
+        en_ram = len(_MEMORIA_CALIENTE_ETAPA_6)
+        bytes_ram = _bytes_totales_memoria_cache()
+
+    info = {
+        "etapa": ETAPA_SEXTA,
+        "archivo_db": str(DB_FILE_ETAPA_6),
+        "existe_db": DB_FILE_ETAPA_6.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_6.stat().st_size if DB_FILE_ETAPA_6.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "entradas_en_memoria": en_ram,
+        "bytes_en_memoria": bytes_ram,
+        "total_entradas_sqlite": int(total_sqlite),
+        "depuracion_inicial": depuracion,
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_SEXTA} cache fractal lista (ram={en_ram}, "
+            f"sqlite={info['total_entradas_sqlite']})."
+        ),
+        nivel="INFO",
+        categoria="CACHE_ETAPA6",
+        metadatos=info,
+    )
+    return info
+
+
+def _fila_a_dict_cache(fila: sqlite3.Row) -> Dict[str, Any]:
+    """Convierte una fila SQLite de `cache_fractal_etapa6` en diccionario."""
+    try:
+        meta = json.loads(fila["metadatos_json"])
+        if not isinstance(meta, dict):
+            meta = {}
+    except (TypeError, ValueError):
+        meta = {}
+
+    return {
+        "clave": str(fila["clave"]),
+        "huella_canonica": str(fila["huella_canonica"]),
+        "huella_esqueleto": str(fila["huella_esqueleto"]),
+        "origen": str(fila["origen"]),
+        "etiqueta": str(fila["etiqueta"]),
+        "valor_texto": str(fila["valor_texto"]),
+        "metadatos": meta,
+        "tamano_bytes": int(fila["tamano_bytes"]),
+        "ttl_segundos": int(fila["ttl_segundos"]),
+        "creado_utc": str(fila["creado_utc"]),
+        "expira_utc": str(fila["expira_utc"]),
+        "expira_epoch": float(fila["expira_epoch"]),
+        "ultimo_acceso_utc": str(fila["ultimo_acceso_utc"]),
+        "hits": int(fila["hits"]),
+    }
+
+
+def _tocar_lru_memoria(clave: str) -> None:
+    """Mueve `clave` al extremo mas reciente del orden LRU en RAM."""
+    while clave in _ORDEN_LRU_ETAPA_6:
+        try:
+            _ORDEN_LRU_ETAPA_6.remove(clave)
+        except ValueError:
+            break
+    _ORDEN_LRU_ETAPA_6.append(clave)
+
+
+def _evictar_si_excede_presupuesto(bytes_entrantes: int) -> int:
+    """Expulsa entradas antiguas por LRU si se supera el limite de RAM o entradas."""
+    expulsadas = 0
+    while (
+        len(_MEMORIA_CALIENTE_ETAPA_6) >= MAX_ENTRADAS_CACHE_MEMORIA
+        or (_bytes_totales_memoria_cache() + bytes_entrantes) > MAX_BYTES_CACHE_MEMORIA
+    ) and _ORDEN_LRU_ETAPA_6:
+        mas_antigua = _ORDEN_LRU_ETAPA_6.popleft()
+        if mas_antigua in _MEMORIA_CALIENTE_ETAPA_6:
+            del _MEMORIA_CALIENTE_ETAPA_6[mas_antigua]
+            expulsadas += 1
+            _ESTADISTICAS_CACHE_MEM["evicciones_lru"] += 1
+    return expulsadas
+
+
+def depurar_expiradas_etapa_6() -> Dict[str, Any]:
+    """Elimina entradas caducadas tanto en memoria RAM como en SQLite."""
+    ahora_ep = _epoch_ahora()
+    expiradas_ram = 0
+    expiradas_db = 0
+
+    with _LOCK_CACHE_ETAPA_6:
+        claves_caducadas = [
+            k
+            for k, v in _MEMORIA_CALIENTE_ETAPA_6.items()
+            if float(v.get("expira_epoch", 0.0)) <= ahora_ep
+        ]
+        for k in claves_caducadas:
+            del _MEMORIA_CALIENTE_ETAPA_6[k]
+            expiradas_ram += 1
+            _ESTADISTICAS_CACHE_MEM["expiraciones"] += 1
+        if claves_caducadas:
+            nuevo_orden = deque(x for x in _ORDEN_LRU_ETAPA_6 if x not in set(claves_caducadas))
+            _ORDEN_LRU_ETAPA_6.clear()
+            _ORDEN_LRU_ETAPA_6.extend(nuevo_orden)
+
+    with _LOCK_DB_ETAPA_6:
+        conn = _abrir_conexion_sqlite_etapa6()
+        try:
+            _crear_esquema_sqlite_etapa6(conn)
+            cur = conn.execute(
+                "DELETE FROM cache_fractal_etapa6 WHERE expira_epoch <= ?;",
+                (ahora_ep,),
+            )
+            expiradas_db = int(cur.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "depurado_utc": obtener_timestamp_utc(),
+        "expiradas_ram": expiradas_ram,
+        "expiradas_sqlite": expiradas_db,
+    }
+
+
+def guardar_en_cache_fractal_etapa_6(
+    clave_o_texto: Any,
+    valor_texto: Any,
+    ttl_segundos: int = TTL_CACHE_SEGUNDOS_POR_DEFECTO,
+    origen: str = "general",
+    etiqueta: str = "cache_etapa6",
+    metadatos: Optional[Dict[str, Any]] = None,
+    persistir_sqlite: bool = True,
+) -> Dict[str, Any]:
+    """Guarda o actualiza una entrada en memoria caliente y opcionalmente en SQLite."""
+    depurar_expiradas_etapa_6()
+
+    ttl_seguro = parsear_entero_seguro(
+        ttl_segundos,
+        defecto=TTL_CACHE_SEGUNDOS_POR_DEFECTO,
+        minimo=TTL_CACHE_MINIMO,
+        maximo=TTL_CACHE_MAXIMO,
+    )
+    clave, h_canon, h_esq = _construir_clave_cache(clave_o_texto)
+    valor_str = limpiar_texto_base(valor_texto) if not isinstance(valor_texto, (dict, list)) else json.dumps(
+        valor_texto, ensure_ascii=False, separators=(",", ":")
+    )
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "cache_etapa6").strip() or "cache_etapa6")[:64]
+    meta_dict = dict(metadatos) if isinstance(metadatos, dict) else {}
+
+    ahora_ep = _epoch_ahora()
+    expira_ep = ahora_ep + float(ttl_seguro)
+    ahora_iso = _epoch_a_iso_utc(ahora_ep)
+    expira_iso = _epoch_a_iso_utc(expira_ep)
+    tam_bytes = _estimar_bytes_entrada(clave, valor_str, meta_dict)
+
+    entrada_dict = {
+        "clave": clave,
+        "huella_canonica": h_canon,
+        "huella_esqueleto": h_esq,
+        "origen": origen_limpio,
+        "etiqueta": etiqueta_limpia,
+        "valor_texto": valor_str,
+        "metadatos": meta_dict,
+        "tamano_bytes": tam_bytes,
+        "ttl_segundos": ttl_seguro,
+        "creado_utc": ahora_iso,
+        "expira_utc": expira_iso,
+        "expira_epoch": expira_ep,
+        "ultimo_acceso_utc": ahora_iso,
+        "hits": 0,
+    }
+
+    evictadas = 0
+    with _LOCK_CACHE_ETAPA_6:
+        evictadas = _evictar_si_excede_presupuesto(tam_bytes)
+        _MEMORIA_CALIENTE_ETAPA_6[clave] = dict(entrada_dict)
+        _tocar_lru_memoria(clave)
+        _ESTADISTICAS_CACHE_MEM["inserciones"] += 1
+
+    if persistir_sqlite:
+        meta_json = json.dumps(meta_dict, ensure_ascii=False, separators=(",", ":"))
+        with _LOCK_DB_ETAPA_6:
+            conn = _abrir_conexion_sqlite_etapa6()
+            try:
+                _crear_esquema_sqlite_etapa6(conn)
+                conn.execute(
+                    """
+                    INSERT INTO cache_fractal_etapa6 (
+                        clave, huella_canonica, huella_esqueleto, origen, etiqueta,
+                        valor_texto, metadatos_json, tamano_bytes, ttl_segundos,
+                        expira_epoch, hits, creado_utc, expira_utc, ultimo_acceso_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    ON CONFLICT(clave) DO UPDATE SET
+                        huella_canonica = excluded.huella_canonica,
+                        huella_esqueleto = excluded.huella_esqueleto,
+                        origen = excluded.origen,
+                        etiqueta = excluded.etiqueta,
+                        valor_texto = excluded.valor_texto,
+                        metadatos_json = excluded.metadatos_json,
+                        tamano_bytes = excluded.tamano_bytes,
+                        ttl_segundos = excluded.ttl_segundos,
+                        expira_epoch = excluded.expira_epoch,
+                        expira_utc = excluded.expira_utc,
+                        ultimo_acceso_utc = excluded.ultimo_acceso_utc;
+                    """,
+                    (
+                        clave,
+                        h_canon,
+                        h_esq,
+                        origen_limpio,
+                        etiqueta_limpia,
+                        valor_str,
+                        meta_json,
+                        tam_bytes,
+                        ttl_seguro,
+                        expira_ep,
+                        ahora_iso,
+                        expira_iso,
+                        ahora_iso,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    escribir_evento_log(
+        mensaje=f"Cache Etapa 6 guardada clave='{clave}' ttl={ttl_seguro}s bytes={tam_bytes}",
+        nivel="INFO",
+        categoria="CACHE_GUARDAR_ETAPA6",
+        metadatos={"clave": clave, "ttl_segundos": ttl_seguro, "evicciones_lru": evictadas},
+    )
+
+    return {
+        "guardado": True,
+        "persistido_sqlite": persistir_sqlite,
+        "evicciones_lru_en_operacion": evictadas,
+        "entrada": entrada_dict,
+    }
+
+
+def consultar_cache_fractal_etapa_6(clave_o_texto: Any) -> ResultadoConsultaCache:
+    """Busca primero en RAM caliente y luego en SQLite, actualizando hits y TTL."""
+    clave, _, _ = _construir_clave_cache(clave_o_texto)
+    ahora_ep = _epoch_ahora()
+    ahora_iso = _epoch_a_iso_utc(ahora_ep)
+
+    with _LOCK_CACHE_ETAPA_6:
+        item_ram = _MEMORIA_CALIENTE_ETAPA_6.get(clave)
+        if item_ram is not None:
+            if float(item_ram.get("expira_epoch", 0.0)) <= ahora_ep:
+                del _MEMORIA_CALIENTE_ETAPA_6[clave]
+                _ESTADISTICAS_CACHE_MEM["expiraciones"] += 1
+                _ESTADISTICAS_CACHE_MEM["misses"] += 1
+                return ResultadoConsultaCache(
+                    encontrado=False,
+                    capa_origen="memoria_ram",
+                    expirado=True,
+                    clave=clave,
+                    hits_actuales=0,
+                    entrada=None,
+                    consultado_utc=ahora_iso,
+                )
+
+            item_ram["hits"] = int(item_ram.get("hits", 0)) + 1
+            item_ram["ultimo_acceso_utc"] = ahora_iso
+            _tocar_lru_memoria(clave)
+            _ESTADISTICAS_CACHE_MEM["hits_memoria"] += 1
+            copia_ram = dict(item_ram)
+            return ResultadoConsultaCache(
+                encontrado=True,
+                capa_origen="memoria_ram",
+                expirado=False,
+                clave=clave,
+                hits_actuales=int(copia_ram["hits"]),
+                entrada=copia_ram,
+                consultado_utc=ahora_iso,
+            )
+
+    with _LOCK_DB_ETAPA_6:
+        conn = _abrir_conexion_sqlite_etapa6()
+        try:
+            _crear_esquema_sqlite_etapa6(conn)
+            fila = conn.execute(
+                "SELECT * FROM cache_fractal_etapa6 WHERE clave = ? LIMIT 1;",
+                (clave,),
+            ).fetchone()
+
+            if fila is None:
+                with _LOCK_CACHE_ETAPA_6:
+                    _ESTADISTICAS_CACHE_MEM["misses"] += 1
+                return ResultadoConsultaCache(
+                    encontrado=False,
+                    capa_origen="ninguna",
+                    expirado=False,
+                    clave=clave,
+                    hits_actuales=0,
+                    entrada=None,
+                    consultado_utc=ahora_iso,
+                )
+
+            if float(fila["expira_epoch"]) <= ahora_ep:
+                conn.execute("DELETE FROM cache_fractal_etapa6 WHERE clave = ?;", (clave,))
+                conn.commit()
+                with _LOCK_CACHE_ETAPA_6:
+                    _ESTADISTICAS_CACHE_MEM["expiraciones"] += 1
+                    _ESTADISTICAS_CACHE_MEM["misses"] += 1
+                return ResultadoConsultaCache(
+                    encontrado=False,
+                    capa_origen="sqlite",
+                    expirado=True,
+                    clave=clave,
+                    hits_actuales=0,
+                    entrada=None,
+                    consultado_utc=ahora_iso,
+                )
+
+            nuevos_hits = int(fila["hits"]) + 1
+            conn.execute(
+                """
+                UPDATE cache_fractal_etapa6
+                SET hits = ?, ultimo_acceso_utc = ?
+                WHERE clave = ?;
+                """,
+                (nuevos_hits, ahora_iso, clave),
+            )
+            conn.commit()
+            entrada_db = _fila_a_dict_cache(fila)
+            entrada_db["hits"] = nuevos_hits
+            entrada_db["ultimo_acceso_utc"] = ahora_iso
+        finally:
+            conn.close()
+
+    with _LOCK_CACHE_ETAPA_6:
+        _evictar_si_excede_presupuesto(int(entrada_db.get("tamano_bytes", 256)))
+        _MEMORIA_CALIENTE_ETAPA_6[clave] = dict(entrada_db)
+        _tocar_lru_memoria(clave)
+        _ESTADISTICAS_CACHE_MEM["hits_sqlite"] += 1
+
+    return ResultadoConsultaCache(
+        encontrado=True,
+        capa_origen="sqlite_promovido_a_ram",
+        expirado=False,
+        clave=clave,
+        hits_actuales=nuevos_hits,
+        entrada=entrada_db,
+        consultado_utc=ahora_iso,
+    )
+
+
+def invalidar_cache_fractal_etapa_6(
+    clave_o_texto: Optional[Any] = None,
+    origen_filtro: Optional[str] = None,
+    limpiar_todo: bool = False,
+) -> Dict[str, Any]:
+    """Invalida una entrada especifica, por origen o toda la cache fractal."""
+    eliminadas_ram = 0
+    eliminadas_db = 0
+    clave_objetivo: Optional[str] = None
+
+    if clave_o_texto is not None and str(clave_o_texto).strip() != "":
+        clave_objetivo, _, _ = _construir_clave_cache(clave_o_texto)
+
+    origen_limpio = str(origen_filtro).strip() if origen_filtro else ""
+
+    with _LOCK_CACHE_ETAPA_6:
+        if limpiar_todo:
+            eliminadas_ram = len(_MEMORIA_CALIENTE_ETAPA_6)
+            _MEMORIA_CALIENTE_ETAPA_6.clear()
+            _ORDEN_LRU_ETAPA_6.clear()
+        elif clave_objetivo:
+            if clave_objetivo in _MEMORIA_CALIENTE_ETAPA_6:
+                del _MEMORIA_CALIENTE_ETAPA_6[clave_objetivo]
+                eliminadas_ram = 1
+            nuevo_orden = deque(x for x in _ORDEN_LRU_ETAPA_6 if x != clave_objetivo)
+            _ORDEN_LRU_ETAPA_6.clear()
+            _ORDEN_LRU_ETAPA_6.extend(nuevo_orden)
+        elif origen_limpio:
+            claves_borrar = [
+                k
+                for k, v in _MEMORIA_CALIENTE_ETAPA_6.items()
+                if str(v.get("origen", "")) == origen_limpio
+            ]
+            for k in claves_borrar:
+                del _MEMORIA_CALIENTE_ETAPA_6[k]
+                eliminadas_ram += 1
+            conjunto_borrar = set(claves_borrar)
+            nuevo_orden = deque(x for x in _ORDEN_LRU_ETAPA_6 if x not in conjunto_borrar)
+            _ORDEN_LRU_ETAPA_6.clear()
+            _ORDEN_LRU_ETAPA_6.extend(nuevo_orden)
+
+        _ESTADISTICAS_CACHE_MEM["invalidaciones"] += eliminadas_ram
+
+    with _LOCK_DB_ETAPA_6:
+        conn = _abrir_conexion_sqlite_etapa6()
+        try:
+            _crear_esquema_sqlite_etapa6(conn)
+            if limpiar_todo:
+                cur = conn.execute("DELETE FROM cache_fractal_etapa6;")
+            elif clave_objetivo:
+                cur = conn.execute(
+                    "DELETE FROM cache_fractal_etapa6 WHERE clave = ?;",
+                    (clave_objetivo,),
+                )
+            elif origen_limpio:
+                cur = conn.execute(
+                    "DELETE FROM cache_fractal_etapa6 WHERE origen = ?;",
+                    (origen_limpio,),
+                )
+            else:
+                cur = None
+            eliminadas_db = int(cur.rowcount or 0) if cur is not None else 0
+            conn.commit()
+        finally:
+            conn.close()
+
+    escribir_auditoria(
+        accion="INVALIDACION_CACHE_ETAPA6",
+        detalle=f"RAM={eliminadas_ram}, SQLite={eliminadas_db}, todo={limpiar_todo}",
+        metadatos={
+            "clave": clave_objetivo,
+            "origen": origen_limpio or None,
+            "limpiar_todo": limpiar_todo,
+        },
+    )
+
+    return {
+        "invalidado_utc": obtener_timestamp_utc(),
+        "clave_objetivo": clave_objetivo,
+        "origen_filtro": origen_limpio or None,
+        "limpiar_todo": limpiar_todo,
+        "eliminadas_ram": eliminadas_ram,
+        "eliminadas_sqlite": eliminadas_db,
+    }
+
+
+def promover_esqueleto_a_cache_etapa_6(
+    esqueleto_id: Optional[int] = None,
+    huella_esqueleto: Optional[str] = None,
+    ttl_segundos: int = TTL_CACHE_SEGUNDOS_POR_DEFECTO,
+) -> Optional[Dict[str, Any]]:
+    """Promueve un esqueleto guardado en la Etapa 3 hacia la cache caliente."""
+    if not DB_FILE_ETAPA_3.exists():
+        return None
+
+    h_limpia = str(huella_esqueleto or "").strip().lower()
+    if esqueleto_id is None and not h_limpia:
+        return None
+
+    with _LOCK_DB_ETAPA_3:
+        conn = _abrir_conexion_sqlite_etapa3()
+        try:
+            _crear_esquema_sqlite_etapa3(conn)
+            if esqueleto_id is not None:
+                fila = conn.execute(
+                    "SELECT * FROM esqueletos_fractales WHERE id = ? LIMIT 1;",
+                    (int(esqueleto_id),),
+                ).fetchone()
+            else:
+                fila = conn.execute(
+                    "SELECT * FROM esqueletos_fractales WHERE huella_esqueleto = ? LIMIT 1;",
+                    (h_limpia,),
+                ).fetchone()
+            if fila is None:
+                return None
+        finally:
+            conn.close()
+
+    clave_promovida = f"cpf_cache:esq_{int(fila['id'])}_{str(fila['huella_esqueleto'])[:14]}"
+    return guardar_en_cache_fractal_etapa_6(
+        clave_o_texto=clave_promovida,
+        valor_texto=str(fila["esqueleto_texto"]),
+        ttl_segundos=ttl_segundos,
+        origen="promocion_etapa3",
+        etiqueta=f"esqueleto_id_{int(fila['id'])}",
+        metadatos={
+            "esqueleto_id": int(fila["id"]),
+            "huella_esqueleto": str(fila["huella_esqueleto"]),
+            "cantidad_slots": int(fila["cantidad_slots"]),
+        },
+        persistir_sqlite=True,
+    )
+
+
+def obtener_metricas_cache_etapa_6(limite_muestra: int = DEFAULT_CACHE_CONSULTA) -> ResumenMetricasCache:
+    """Calcula estadisticas globales de aciertos, memoria y persistencia de cache."""
+    depurar_expiradas_etapa_6()
+    limite_seguro = parsear_entero_seguro(
+        limite_muestra,
+        defecto=DEFAULT_CACHE_CONSULTA,
+        minimo=1,
+        maximo=MAX_CACHE_CONSULTA,
+    )
+
+    with _LOCK_DB_ETAPA_6:
+        conn = _abrir_conexion_sqlite_etapa6()
+        try:
+            _crear_esquema_sqlite_etapa6(conn)
+            total_db = conn.execute(
+                "SELECT COUNT(*) FROM cache_fractal_etapa6;"
+            ).fetchone()[0]
+            _ = conn.execute(
+                "SELECT clave FROM cache_fractal_etapa6 ORDER BY hits DESC, id DESC LIMIT ?;",
+                (limite_seguro,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    with _LOCK_CACHE_ETAPA_6:
+        hits_ram = int(_ESTADISTICAS_CACHE_MEM["hits_memoria"])
+        hits_db = int(_ESTADISTICAS_CACHE_MEM["hits_sqlite"])
+        misses = int(_ESTADISTICAS_CACHE_MEM["misses"])
+        total_hits = hits_ram + hits_db
+        total_consultas = total_hits + misses
+        tasa_acierto = round((total_hits / total_consultas) * 100.0, 2) if total_consultas > 0 else 0.0
+
+        return ResumenMetricasCache(
+            etapa=ETAPA_SEXTA,
+            archivo_db=str(DB_FILE_ETAPA_6),
+            entradas_en_memoria=len(_MEMORIA_CALIENTE_ETAPA_6),
+            max_entradas_memoria=MAX_ENTRADAS_CACHE_MEMORIA,
+            bytes_en_memoria=_bytes_totales_memoria_cache(),
+            max_bytes_memoria=MAX_BYTES_CACHE_MEMORIA,
+            total_entradas_sqlite=int(total_db),
+            hits_memoria=hits_ram,
+            hits_sqlite=hits_db,
+            misses=misses,
+            tasa_acierto_pct=tasa_acierto,
+            inserciones=int(_ESTADISTICAS_CACHE_MEM["inserciones"]),
+            invalidaciones=int(_ESTADISTICAS_CACHE_MEM["invalidaciones"]),
+            expiraciones=int(_ESTADISTICAS_CACHE_MEM["expiraciones"]),
+            evicciones_lru=int(_ESTADISTICAS_CACHE_MEM["evicciones_lru"]),
+            generado_utc=obtener_timestamp_utc(),
+        )
+
+
+ESTADO_ETAPA_6: Dict[str, Any] = inicializar_base_etapa_6()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 6
+# ==============================================================================
+
+@app.route("/etapa-6", methods=["GET"])
+def ruta_etapa_6():
+    """Devuelve metricas y estado de la cache fractal de la Etapa 6."""
+    metricas = obtener_metricas_cache_etapa_6()
+    with _LOCK_CACHE_ETAPA_6:
+        muestra_ram = [
+            {
+                "clave": v.get("clave"),
+                "origen": v.get("origen"),
+                "hits": v.get("hits"),
+                "tamano_bytes": v.get("tamano_bytes"),
+                "expira_utc": v.get("expira_utc"),
+            }
+            for v in list(_MEMORIA_CALIENTE_ETAPA_6.values())[-15:]
+        ]
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEXTA,
+            "metricas": asdict(metricas),
+            "muestra_memoria_caliente": muestra_ram,
+            "rutas_etapa_6": [
+                "/etapa-6",
+                "/etapa-6/guardar",
+                "/etapa-6/consultar",
+                "/etapa-6/invalidar",
+                "/etapa-6/promover",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-6/guardar", methods=["POST", "GET"])
+def ruta_guardar_cache_etapa_6():
+    """Guarda un valor en la cache fractal (RAM + SQLite opcional)."""
+    clave = ""
+    valor = ""
+    ttl = TTL_CACHE_SEGUNDOS_POR_DEFECTO
+    origen = "api"
+    etiqueta = "cache_etapa6"
+    meta: Dict[str, Any] = {}
+    persistir = True
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            clave = str(datos.get("clave") or datos.get("texto") or "")
+            valor = datos.get("valor", datos.get("texto", ""))
+            ttl = parsear_entero_seguro(datos.get("ttl_segundos"), TTL_CACHE_SEGUNDOS_POR_DEFECTO)
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "cache_etapa6"))
+            if isinstance(datos.get("metadatos"), dict):
+                meta = datos.get("metadatos")
+            if "persistir_sqlite" in datos:
+                persistir = bool(datos.get("persistir_sqlite"))
+    else:
+        clave = str(request.args.get("clave") or request.args.get("texto") or "")
+        valor = str(request.args.get("valor") or request.args.get("texto") or "")
+        ttl = parsear_entero_seguro(request.args.get("ttl_segundos"), TTL_CACHE_SEGUNDOS_POR_DEFECTO)
+        origen = str(request.args.get("origen", "query"))
+
+    if not clave.strip() or str(valor).strip() == "":
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_SEXTA,
+                "mensaje": "Debes enviar 'clave' (o 'texto') y 'valor' no vacios.",
+            },
+            codigo_http=400,
+        )
+
+    resultado = guardar_en_cache_fractal_etapa_6(
+        clave_o_texto=clave,
+        valor_texto=valor,
+        ttl_segundos=ttl,
+        origen=origen,
+        etiqueta=etiqueta,
+        metadatos=meta,
+        persistir_sqlite=persistir,
+    )
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEXTA,
+            "resultado": resultado,
+        }
+    )
+
+
+@app.route("/etapa-6/consultar", methods=["POST", "GET"])
+def ruta_consultar_cache_etapa_6():
+    """Consulta una entrada en cache por clave o texto normalizado."""
+    consulta_raw = ""
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            consulta_raw = str(datos.get("clave") or datos.get("texto") or "")
+    else:
+        consulta_raw = str(request.args.get("clave") or request.args.get("texto") or "")
+
+    if not consulta_raw.strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_SEXTA,
+                "mensaje": "Debes enviar 'clave' o 'texto' para consultar la cache.",
+            },
+            codigo_http=400,
+        )
+
+    res = consultar_cache_fractal_etapa_6(consulta_raw)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEXTA,
+            "consulta": asdict(res),
+        }
+    )
+
+
+@app.route("/etapa-6/invalidar", methods=["POST", "GET"])
+def ruta_invalidar_cache_etapa_6():
+    """Invalida entradas de cache por clave/texto, por origen o en su totalidad."""
+    clave_raw = None
+    origen_raw = None
+    limpiar_todo = False
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            clave_raw = datos.get("clave") or datos.get("texto")
+            origen_raw = datos.get("origen")
+            limpiar_todo = bool(datos.get("limpiar_todo", False))
+    else:
+        clave_raw = request.args.get("clave") or request.args.get("texto")
+        origen_raw = request.args.get("origen")
+        limpiar_todo = str(request.args.get("limpiar_todo", "0")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "si",
+        )
+
+    if not limpiar_todo and not clave_raw and not origen_raw:
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_SEXTA,
+                "mensaje": "Indica 'clave'/'texto', 'origen' o 'limpiar_todo=true'.",
+            },
+            codigo_http=400,
+        )
+
+    resultado = invalidar_cache_fractal_etapa_6(
+        clave_o_texto=clave_raw,
+        origen_filtro=origen_raw,
+        limpiar_todo=limpiar_todo,
+    )
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEXTA,
+            "invalidacion": resultado,
+        }
+    )
+
+
+@app.route("/etapa-6/promover", methods=["POST", "GET"])
+def ruta_promover_cache_etapa_6():
+    """Promueve un esqueleto de la Etapa 3 a la cache fractal caliente."""
+    esq_id_raw = None
+    huella_raw = None
+    ttl = TTL_CACHE_SEGUNDOS_POR_DEFECTO
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            esq_id_raw = datos.get("esqueleto_id")
+            huella_raw = datos.get("huella_esqueleto")
+            ttl = parsear_entero_seguro(datos.get("ttl_segundos"), TTL_CACHE_SEGUNDOS_POR_DEFECTO)
+    else:
+        esq_id_raw = request.args.get("esqueleto_id")
+        huella_raw = request.args.get("huella_esqueleto")
+        ttl = parsear_entero_seguro(request.args.get("ttl_segundos"), TTL_CACHE_SEGUNDOS_POR_DEFECTO)
+
+    id_esq: Optional[int] = None
+    if esq_id_raw is not None and str(esq_id_raw).strip() != "":
+        id_esq = parsear_entero_seguro(esq_id_raw, defecto=-1, minimo=1)
+        if id_esq == -1:
+            return _responder_json(
+                {
+                    "estado": "error",
+                    "codigo": 400,
+                    "etapa": ETAPA_SEXTA,
+                    "mensaje": "El parametro 'esqueleto_id' debe ser entero positivo.",
+                },
+                codigo_http=400,
+            )
+
+    promovido = promover_esqueleto_a_cache_etapa_6(
+        esqueleto_id=id_esq,
+        huella_esqueleto=str(huella_raw or ""),
+        ttl_segundos=ttl,
+    )
+    if promovido is None:
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 404,
+                "etapa": ETAPA_SEXTA,
+                "mensaje": "No se encontro el esqueleto indicado en la Etapa 3 para promover.",
+            },
+            codigo_http=404,
+        )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_SEXTA,
+            "promocion": promovido,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
