@@ -3427,6 +3427,822 @@ def ruta_simular_lote_etapa_4():
             "resultados": resultados,
         }
     )
+from collections import deque
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 5: SEGMENTACION EN CHUNKS Y PROTECCION DE MEMORIA
+# ==============================================================================
+# Modulo de la Etapa 5 del motor C-Pro-Fractal.
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Fragmentar textos, reportes o flujos extensos en trozos (chunks)
+#      controlados respetando limites de caracteres y fronteras naturales
+#      (saltos de linea o espacios) para no saturar instancias ligeras.
+#   2. Analizar cada chunk con huella propia, posicion, tamano y esqueleto
+#      ligero sin cargar todo en bloque desordenado.
+#   3. Persistir lotes de chunking y sus fragmentos en SQLite
+#      (`lotes_chunk_etapa5` y `fragmentos_chunk_etapa5`) con control de
+#      presupuesto de memoria y soporte de streaming/iteracion segura.
+#   4. Reconstruir o reensamblar un texto a partir de sus fragmentos
+#      verificando integridad por huella SHA-256.
+#   5. Exponer rutas HTTP `/etapa-5`, `/etapa-5/fragmentar`,
+#      `/etapa-5/reensamblar` y `/etapa-5/lotes` integradas con el log,
+#      auditoria y etapas previas.
+# ==============================================================================
+
+ETAPA_QUINTA: int = 5
+DB_FILE_ETAPA_5: Path = DATA_DIR / "c_pro_fractal_etapa5.sqlite3"
+
+TAMANO_CHUNK_POR_DEFECTO: int = 1_200
+TAMANO_CHUNK_MINIMO: int = 100
+TAMANO_CHUNK_MAXIMO: int = 25_000
+SOLAPAMIENTO_POR_DEFECTO: int = 0
+SOLAPAMIENTO_MAXIMO: int = 2_000
+MAX_FRAGMENTOS_POR_LOTE: int = 1_000
+MAX_LOTES_CONSULTA: int = 200
+DEFAULT_LOTES_CONSULTA: int = 25
+PRESUPUESTO_MEMORIA_LOTE_CHARS: int = 500_000
+
+_LOCK_DB_ETAPA_5 = threading.RLock()
+_VENTANA_CHUNKS_RECIENTES: deque = deque(maxlen=80)
+
+
+@dataclass
+class FragmentoChunk:
+    indice: int
+    total_fragmentos: int
+    inicio_char: int
+    fin_char: int
+    longitud_chars: int
+    solapamiento_previo_chars: int
+    huella_fragmento: str
+    huella_esqueleto_fragmento: str
+    esqueleto_fragmento: str
+    contenido: str
+
+
+@dataclass
+class ResultadoSegmentacionChunks:
+    lote_id: int
+    huella_documento: str
+    longitud_total_chars: int
+    tamano_chunk: int
+    solapamiento_chars: int
+    total_fragmentos: int
+    presupuesto_memoria_ok: bool
+    fragmentos_truncados_por_limite: bool
+    persistido_en: str
+    fragmentos: List[Dict[str, Any]]
+    creado_utc: str
+
+
+@dataclass
+class ResultadoReensamblajeChunks:
+    lote_id: int
+    fragmentos_usados: int
+    fragmentos_faltantes: List[int]
+    longitud_reconstruida: int
+    huella_reconstruida: str
+    coincide_con_documento_original: bool
+    texto_reensamblado: str
+    reensamblado_utc: str
+
+
+@dataclass
+class RegistroLoteChunkSQLite:
+    id: int
+    huella_documento: str
+    origen: str
+    etiqueta: str
+    longitud_total_chars: int
+    tamano_chunk: int
+    solapamiento_chars: int
+    total_fragmentos: int
+    presupuesto_memoria_ok: int
+    creado_utc: str
+
+
+# ==============================================================================
+# MOTOR DE SEGMENTACION SEGURA Y REENSAMBLAJE DE FRAGMENTOS
+# ==============================================================================
+
+def _buscar_corte_limpio(
+    texto: str,
+    inicio: int,
+    fin_ideal: int,
+    ventana_retroceso: int = 120,
+) -> int:
+    """Busca un salto de linea o espacio cercano a `fin_ideal` para evitar cortes bruscos."""
+    longitud = len(texto)
+    if fin_ideal >= longitud:
+        return longitud
+    if fin_ideal <= inicio:
+        return min(longitud, inicio + 1)
+
+    limite_inferior = max(inicio + 1, fin_ideal - ventana_retroceso)
+    segmento_ventana = texto[limite_inferior:fin_ideal]
+
+    idx_salto = segmento_ventana.rfind("\n")
+    if idx_salto != -1:
+        candidato = limite_inferior + idx_salto + 1
+        if candidato > inicio:
+            return candidato
+
+    idx_espacio = segmento_ventana.rfind(" ")
+    if idx_espacio != -1:
+        candidato = limite_inferior + idx_espacio + 1
+        if candidato > inicio:
+            return candidato
+
+    return fin_ideal
+
+
+def iterar_fragmentos_texto(
+    texto_crudo: Any,
+    tamano_chunk: int = TAMANO_CHUNK_POR_DEFECTO,
+    solapamiento: int = SOLAPAMIENTO_POR_DEFECTO,
+    incluir_esqueleto: bool = True,
+):
+    """Generador (streaming) de fragmentos `FragmentoChunk` de bajo consumo."""
+    texto_limpio = limpiar_texto_base(texto_crudo)
+    if not texto_limpio:
+        return
+
+    tam_seguro = parsear_entero_seguro(
+        tamano_chunk,
+        defecto=TAMANO_CHUNK_POR_DEFECTO,
+        minimo=TAMANO_CHUNK_MINIMO,
+        maximo=TAMANO_CHUNK_MAXIMO,
+    )
+    solap_seguro = parsear_entero_seguro(
+        solapamiento,
+        defecto=SOLAPAMIENTO_POR_DEFECTO,
+        minimo=0,
+        maximo=min(SOLAPAMIENTO_MAXIMO, tam_seguro // 2),
+    )
+
+    longitud_total = len(texto_limpio)
+    cortes: List[Tuple[int, int, int]] = []
+    cursor = 0
+    solap_aplicado = 0
+
+    while cursor < longitud_total and len(cortes) < MAX_FRAGMENTOS_POR_LOTE:
+        fin_ideal = min(longitud_total, cursor + tam_seguro)
+        fin_real = _buscar_corte_limpio(texto_limpio, cursor, fin_ideal)
+        if fin_real <= cursor:
+            fin_real = min(longitud_total, cursor + tam_seguro)
+
+        cortes.append((cursor, fin_real, solap_aplicado))
+        if fin_real >= longitud_total:
+            break
+
+        siguiente_inicio = max(cursor + 1, fin_real - solap_seguro)
+        solap_aplicado = max(0, fin_real - siguiente_inicio)
+        cursor = siguiente_inicio
+
+    total_frag = len(cortes)
+    for indice, (ini, fin, solap_prev) in enumerate(cortes, start=1):
+        trozo = texto_limpio[ini:fin]
+        huella_frag = calcular_sha256_texto(trozo)
+        if incluir_esqueleto:
+            ext = extraer_esqueleto_y_variables(trozo)
+            huella_esq = ext.huella_esqueleto
+            esq_txt = ext.esqueleto_texto
+        else:
+            huella_esq = ""
+            esq_txt = ""
+
+        yield FragmentoChunk(
+            indice=indice,
+            total_fragmentos=total_frag,
+            inicio_char=ini,
+            fin_char=fin,
+            longitud_chars=len(trozo),
+            solapamiento_previo_chars=solap_prev,
+            huella_fragmento=huella_frag,
+            huella_esqueleto_fragmento=huella_esq,
+            esqueleto_fragmento=esq_txt,
+            contenido=trozo,
+        )
+
+
+def segmentar_texto_en_chunks(
+    texto_crudo: Any,
+    tamano_chunk: int = TAMANO_CHUNK_POR_DEFECTO,
+    solapamiento: int = SOLAPAMIENTO_POR_DEFECTO,
+    incluir_esqueleto: bool = True,
+) -> Dict[str, Any]:
+    """Ejecuta la segmentacion completa de un texto en memoria controlada."""
+    texto_limpio = limpiar_texto_base(texto_crudo)
+    huella_doc = calcular_sha256_texto(texto_limpio)
+    long_total = len(texto_limpio)
+
+    tam_seguro = parsear_entero_seguro(
+        tamano_chunk,
+        defecto=TAMANO_CHUNK_POR_DEFECTO,
+        minimo=TAMANO_CHUNK_MINIMO,
+        maximo=TAMANO_CHUNK_MAXIMO,
+    )
+    solap_seguro = parsear_entero_seguro(
+        solapamiento,
+        defecto=SOLAPAMIENTO_POR_DEFECTO,
+        minimo=0,
+        maximo=min(SOLAPAMIENTO_MAXIMO, tam_seguro // 2),
+    )
+
+    fragmentos_lista: List[Dict[str, Any]] = []
+    acumulado_chars = 0
+    presupuesto_ok = True
+    truncado_por_limite = False
+
+    for frag in iterar_fragmentos_texto(
+        texto_crudo=texto_limpio,
+        tamano_chunk=tam_seguro,
+        solapamiento=solap_seguro,
+        incluir_esqueleto=incluir_esqueleto,
+    ):
+        if acumulado_chars + frag.longitud_chars > PRESUPUESTO_MEMORIA_LOTE_CHARS:
+            presupuesto_ok = False
+            truncado_por_limite = True
+            break
+        acumulado_chars += frag.longitud_chars
+        fragmentos_lista.append(asdict(frag))
+
+    if len(fragmentos_lista) >= MAX_FRAGMENTOS_POR_LOTE and long_total > 0:
+        truncado_por_limite = True
+
+    return {
+        "huella_documento": huella_doc,
+        "longitud_total_chars": long_total,
+        "tamano_chunk": tam_seguro,
+        "solapamiento_chars": solap_seguro,
+        "total_fragmentos": len(fragmentos_lista),
+        "presupuesto_memoria_ok": presupuesto_ok,
+        "fragmentos_truncados_por_limite": truncado_por_limite,
+        "fragmentos": fragmentos_lista,
+    }
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSULTA DE LOTES DE CHUNKS EN SQLITE (ETAPA 5)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa5() -> sqlite3.Connection:
+    """Abre una conexion SQLite dedicada a lotes y fragmentos en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_5),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa5(conn: sqlite3.Connection) -> None:
+    """Crea tablas e indices de lotes y fragmentos para la Etapa 5."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lotes_chunk_etapa5 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            huella_documento TEXT NOT NULL,
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'chunk_etapa5',
+            longitud_total_chars INTEGER NOT NULL DEFAULT 0,
+            tamano_chunk INTEGER NOT NULL DEFAULT 1200,
+            solapamiento_chars INTEGER NOT NULL DEFAULT 0,
+            total_fragmentos INTEGER NOT NULL DEFAULT 0,
+            presupuesto_memoria_ok INTEGER NOT NULL DEFAULT 1,
+            creado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fragmentos_chunk_etapa5 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lote_id INTEGER NOT NULL,
+            indice INTEGER NOT NULL,
+            total_fragmentos INTEGER NOT NULL,
+            inicio_char INTEGER NOT NULL,
+            fin_char INTEGER NOT NULL,
+            longitud_chars INTEGER NOT NULL,
+            solapamiento_previo_chars INTEGER NOT NULL DEFAULT 0,
+            huella_fragmento TEXT NOT NULL,
+            huella_esqueleto_fragmento TEXT NOT NULL DEFAULT '',
+            esqueleto_fragmento TEXT NOT NULL DEFAULT '',
+            contenido TEXT NOT NULL,
+            FOREIGN KEY (lote_id) REFERENCES lotes_chunk_etapa5(id)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_lotes_huella_doc
+        ON lotes_chunk_etapa5 (huella_documento, id DESC);
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_fragmentos_lote_indice
+        ON fragmentos_chunk_etapa5 (lote_id, indice ASC);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_5() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 5 y devuelve su diagnostico."""
+    with _LOCK_DB_ETAPA_5:
+        conn = _abrir_conexion_sqlite_etapa5()
+        try:
+            _crear_esquema_sqlite_etapa5(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_lotes = conn.execute(
+                "SELECT COUNT(*) FROM lotes_chunk_etapa5;"
+            ).fetchone()[0]
+            total_fragmentos = conn.execute(
+                "SELECT COUNT(*) FROM fragmentos_chunk_etapa5;"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    info = {
+        "etapa": ETAPA_QUINTA,
+        "archivo_db": str(DB_FILE_ETAPA_5),
+        "existe_db": DB_FILE_ETAPA_5.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_5.stat().st_size if DB_FILE_ETAPA_5.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_lotes_registrados": int(total_lotes),
+        "total_fragmentos_guardados": int(total_fragmentos),
+        "presupuesto_memoria_lote_chars": PRESUPUESTO_MEMORIA_LOTE_CHARS,
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_QUINTA} chunks-SQLite lista en {DB_FILE_ETAPA_5.name} "
+            f"(lotes={info['total_lotes_registrados']}, fragmentos={info['total_fragmentos_guardados']})."
+        ),
+        nivel="INFO",
+        categoria="CHUNKS_ETAPA5",
+        metadatos=info,
+    )
+    return info
+
+
+def guardar_lote_chunks_etapa_5(
+    texto_crudo: Any,
+    tamano_chunk: int = TAMANO_CHUNK_POR_DEFECTO,
+    solapamiento: int = SOLAPAMIENTO_POR_DEFECTO,
+    origen: str = "general",
+    etiqueta: str = "chunk_etapa5",
+    incluir_esqueleto: bool = True,
+) -> ResultadoSegmentacionChunks:
+    """Segmenta un texto en chunks y persiste el lote y fragmentos en SQLite."""
+    seg = segmentar_texto_en_chunks(
+        texto_crudo=texto_crudo,
+        tamano_chunk=tamano_chunk,
+        solapamiento=solapamiento,
+        incluir_esqueleto=incluir_esqueleto,
+    )
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "chunk_etapa5").strip() or "chunk_etapa5")[:64]
+    ahora_utc = obtener_timestamp_utc()
+
+    with _LOCK_DB_ETAPA_5:
+        conn = _abrir_conexion_sqlite_etapa5()
+        try:
+            _crear_esquema_sqlite_etapa5(conn)
+            cur = conn.execute(
+                """
+                INSERT INTO lotes_chunk_etapa5 (
+                    huella_documento,
+                    origen,
+                    etiqueta,
+                    longitud_total_chars,
+                    tamano_chunk,
+                    solapamiento_chars,
+                    total_fragmentos,
+                    presupuesto_memoria_ok,
+                    creado_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    seg["huella_documento"],
+                    origen_limpio,
+                    etiqueta_limpia,
+                    seg["longitud_total_chars"],
+                    seg["tamano_chunk"],
+                    seg["solapamiento_chars"],
+                    seg["total_fragmentos"],
+                    1 if seg["presupuesto_memoria_ok"] else 0,
+                    ahora_utc,
+                ),
+            )
+            lote_id = int(cur.lastrowid)
+
+            for frag in seg["fragmentos"]:
+                conn.execute(
+                    """
+                    INSERT INTO fragmentos_chunk_etapa5 (
+                        lote_id,
+                        indice,
+                        total_fragmentos,
+                        inicio_char,
+                        fin_char,
+                        longitud_chars,
+                        solapamiento_previo_chars,
+                        huella_fragmento,
+                        huella_esqueleto_fragmento,
+                        esqueleto_fragmento,
+                        contenido
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        lote_id,
+                        int(frag["indice"]),
+                        int(frag["total_fragmentos"]),
+                        int(frag["inicio_char"]),
+                        int(frag["fin_char"]),
+                        int(frag["longitud_chars"]),
+                        int(frag["solapamiento_previo_chars"]),
+                        str(frag["huella_fragmento"]),
+                        str(frag["huella_esqueleto_fragmento"]),
+                        str(frag["esqueleto_fragmento"]),
+                        str(frag["contenido"]),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    _VENTANA_CHUNKS_RECIENTES.append(
+        {
+            "lote_id": lote_id,
+            "huella_documento": seg["huella_documento"][:16],
+            "total_fragmentos": seg["total_fragmentos"],
+            "longitud_total_chars": seg["longitud_total_chars"],
+            "creado_utc": ahora_utc,
+        }
+    )
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa 5 lote_id={lote_id} creado con {seg['total_fragmentos']} fragmentos "
+            f"({seg['longitud_total_chars']} chars)."
+        ),
+        nivel="INFO",
+        categoria="CHUNKS_LOTE",
+        metadatos={
+            "lote_id": lote_id,
+            "total_fragmentos": seg["total_fragmentos"],
+            "origen": origen_limpio,
+        },
+    )
+
+    return ResultadoSegmentacionChunks(
+        lote_id=lote_id,
+        huella_documento=seg["huella_documento"],
+        longitud_total_chars=seg["longitud_total_chars"],
+        tamano_chunk=seg["tamano_chunk"],
+        solapamiento_chars=seg["solapamiento_chars"],
+        total_fragmentos=seg["total_fragmentos"],
+        presupuesto_memoria_ok=seg["presupuesto_memoria_ok"],
+        fragmentos_truncados_por_limite=seg["fragmentos_truncados_por_limite"],
+        persistido_en=str(DB_FILE_ETAPA_5),
+        fragmentos=seg["fragmentos"],
+        creado_utc=ahora_utc,
+    )
+
+
+def listar_lotes_chunks_etapa_5(
+    limite: int = DEFAULT_LOTES_CONSULTA,
+    origen_filtro: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lista lotes de chunking almacenados en SQLite."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_LOTES_CONSULTA,
+        minimo=1,
+        maximo=MAX_LOTES_CONSULTA,
+    )
+    origen_limpio = str(origen_filtro).strip() if origen_filtro else ""
+
+    with _LOCK_DB_ETAPA_5:
+        conn = _abrir_conexion_sqlite_etapa5()
+        try:
+            _crear_esquema_sqlite_etapa5(conn)
+            if origen_limpio:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM lotes_chunk_etapa5
+                    WHERE origen = ?
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (origen_limpio, limite_seguro),
+                ).fetchall()
+            else:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM lotes_chunk_etapa5
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (limite_seguro,),
+                ).fetchall()
+        finally:
+            conn.close()
+
+    lotes = [
+        asdict(
+            RegistroLoteChunkSQLite(
+                id=int(f["id"]),
+                huella_documento=str(f["huella_documento"]),
+                origen=str(f["origen"]),
+                etiqueta=str(f["etiqueta"]),
+                longitud_total_chars=int(f["longitud_total_chars"]),
+                tamano_chunk=int(f["tamano_chunk"]),
+                solapamiento_chars=int(f["solapamiento_chars"]),
+                total_fragmentos=int(f["total_fragmentos"]),
+                presupuesto_memoria_ok=int(f["presupuesto_memoria_ok"]),
+                creado_utc=str(f["creado_utc"]),
+            )
+        )
+        for f in filas
+    ]
+
+    return {
+        "etapa": ETAPA_QUINTA,
+        "archivo_db": str(DB_FILE_ETAPA_5),
+        "filtro_origen": origen_limpio or None,
+        "limite_solicitado": limite_seguro,
+        "lotes_devueltos": len(lotes),
+        "lotes": lotes,
+    }
+
+
+def reensamblar_lote_etapa_5(lote_id: int) -> Optional[ResultadoReensamblajeChunks]:
+    """Reconstruye el texto de un lote desde sus fragmentos y valida su huella."""
+    if lote_id < 1:
+        return None
+
+    with _LOCK_DB_ETAPA_5:
+        conn = _abrir_conexion_sqlite_etapa5()
+        try:
+            _crear_esquema_sqlite_etapa5(conn)
+            lote = conn.execute(
+                "SELECT * FROM lotes_chunk_etapa5 WHERE id = ? LIMIT 1;",
+                (int(lote_id),),
+            ).fetchone()
+            if lote is None:
+                return None
+
+            filas_frag = conn.execute(
+                """
+                SELECT indice, total_fragmentos, solapamiento_previo_chars, contenido
+                FROM fragmentos_chunk_etapa5
+                WHERE lote_id = ?
+                ORDER BY indice ASC;
+                """,
+                (int(lote_id),),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    esperados = int(lote["total_fragmentos"])
+    indices_presentes = [int(f["indice"]) for f in filas_frag]
+    conjunto_presente = set(indices_presentes)
+    faltantes = [i for i in range(1, esperados + 1) if i not in conjunto_presente]
+
+    partes: List[str] = []
+    for idx_pos, fila in enumerate(filas_frag):
+        contenido_frag = str(fila["contenido"])
+        solap_prev = int(fila["solapamiento_previo_chars"])
+        if idx_pos > 0 and solap_prev > 0 and solap_prev < len(contenido_frag):
+            partes.append(contenido_frag[solap_prev:])
+        else:
+            partes.append(contenido_frag)
+
+    texto_reconstruido = "".join(partes)
+    huella_rec = calcular_sha256_texto(texto_reconstruido)
+    coincide = (
+        len(faltantes) == 0
+        and int(lote["solapamiento_chars"]) == 0
+        and huella_rec == str(lote["huella_documento"])
+    )
+
+    return ResultadoReensamblajeChunks(
+        lote_id=int(lote_id),
+        fragmentos_usados=len(filas_frag),
+        fragmentos_faltantes=faltantes,
+        longitud_reconstruida=len(texto_reconstruido),
+        huella_reconstruida=huella_rec,
+        coincide_con_documento_original=coincide,
+        texto_reensamblado=texto_reconstruido,
+        reensamblado_utc=obtener_timestamp_utc(),
+    )
+
+
+ESTADO_ETAPA_5: Dict[str, Any] = inicializar_base_etapa_5()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 5
+# ==============================================================================
+
+@app.route("/etapa-5", methods=["GET"])
+def ruta_etapa_5():
+    """Devuelve estado y configuracion del motor de chunking de la Etapa 5."""
+    info = inicializar_base_etapa_5()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_QUINTA,
+            "chunking": info,
+            "parametros_seguridad": {
+                "tamano_chunk_defecto": TAMANO_CHUNK_POR_DEFECTO,
+                "tamano_chunk_minimo": TAMANO_CHUNK_MINIMO,
+                "tamano_chunk_maximo": TAMANO_CHUNK_MAXIMO,
+                "solapamiento_maximo": SOLAPAMIENTO_MAXIMO,
+                "max_fragmentos_por_lote": MAX_FRAGMENTOS_POR_LOTE,
+                "presupuesto_memoria_lote_chars": PRESUPUESTO_MEMORIA_LOTE_CHARS,
+            },
+            "ventana_reciente": list(_VENTANA_CHUNKS_RECIENTES)[-15:],
+            "rutas_etapa_5": [
+                "/etapa-5",
+                "/etapa-5/fragmentar",
+                "/etapa-5/reensamblar",
+                "/etapa-5/lotes",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-5/fragmentar", methods=["POST", "GET"])
+def ruta_fragmentar_etapa_5():
+    """Segmenta un texto en chunks y opcionalmente guarda el lote en SQLite."""
+    texto = ""
+    tamano = TAMANO_CHUNK_POR_DEFECTO
+    solap = SOLAPAMIENTO_POR_DEFECTO
+    origen = "api"
+    etiqueta = "chunk_etapa5"
+    incluir_esq = True
+    persistir = True
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+            tamano = parsear_entero_seguro(datos.get("tamano_chunk"), TAMANO_CHUNK_POR_DEFECTO)
+            solap = parsear_entero_seguro(datos.get("solapamiento"), SOLAPAMIENTO_POR_DEFECTO)
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "chunk_etapa5"))
+            if "incluir_esqueleto" in datos:
+                incluir_esq = bool(datos.get("incluir_esqueleto"))
+            if "persistir" in datos:
+                persistir = bool(datos.get("persistir"))
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+            tamano = parsear_entero_seguro(request.form.get("tamano_chunk"), TAMANO_CHUNK_POR_DEFECTO)
+            solap = parsear_entero_seguro(request.form.get("solapamiento"), SOLAPAMIENTO_POR_DEFECTO)
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+        tamano = parsear_entero_seguro(request.args.get("tamano_chunk"), TAMANO_CHUNK_POR_DEFECTO)
+        solap = parsear_entero_seguro(request.args.get("solapamiento"), SOLAPAMIENTO_POR_DEFECTO)
+        origen = str(request.args.get("origen", "query"))
+        persistir = str(request.args.get("persistir", "1")).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+
+    if not str(texto or "").strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_QUINTA,
+                "mensaje": "Debes enviar un campo 'texto' no vacio para fragmentar.",
+            },
+            codigo_http=400,
+        )
+
+    if persistir:
+        resultado_lote = guardar_lote_chunks_etapa_5(
+            texto_crudo=texto,
+            tamano_chunk=tamano,
+            solapamiento=solap,
+            origen=origen,
+            etiqueta=etiqueta,
+            incluir_esqueleto=incluir_esq,
+        )
+        escribir_auditoria(
+            accion="FRAGMENTACION_CHUNKS_ETAPA5",
+            detalle=(
+                f"Lote_id={resultado_lote.lote_id}, fragmentos={resultado_lote.total_fragmentos}, "
+                f"chars={resultado_lote.longitud_total_chars}"
+            ),
+            metadatos={
+                "lote_id": resultado_lote.lote_id,
+                "total_fragmentos": resultado_lote.total_fragmentos,
+            },
+        )
+        return _responder_json(
+            {
+                "estado": "ok",
+                "etapa": ETAPA_QUINTA,
+                "persistido": True,
+                "segmentacion": asdict(resultado_lote),
+            }
+        )
+
+    seg_sin_guardar = segmentar_texto_en_chunks(
+        texto_crudo=texto,
+        tamano_chunk=tamano,
+        solapamiento=solap,
+        incluir_esqueleto=incluir_esq,
+    )
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_QUINTA,
+            "persistido": False,
+            "segmentacion": seg_sin_guardar,
+        }
+    )
+
+
+@app.route("/etapa-5/reensamblar", methods=["POST", "GET"])
+def ruta_reensamblar_etapa_5():
+    """Reconstruye un lote guardado en SQLite a partir de su `lote_id`."""
+    lote_raw = None
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            lote_raw = datos.get("lote_id")
+    else:
+        lote_raw = request.args.get("lote_id")
+
+    lote_id = parsear_entero_seguro(lote_raw, defecto=-1, minimo=1)
+    if lote_id == -1:
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_QUINTA,
+                "mensaje": "Debes indicar un 'lote_id' entero positivo.",
+            },
+            codigo_http=400,
+        )
+
+    reensamblado = reensamblar_lote_etapa_5(lote_id)
+    if reensamblado is None:
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 404,
+                "etapa": ETAPA_QUINTA,
+                "mensaje": f"No se encontro el lote de chunks con id {lote_id}.",
+            },
+            codigo_http=404,
+        )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_QUINTA,
+            "reensamblaje": asdict(reensamblado),
+        }
+    )
+
+
+@app.route("/etapa-5/lotes", methods=["GET"])
+def ruta_lotes_etapa_5():
+    """Lista los lotes de fragmentos registrados en la Etapa 5."""
+    limite = request.args.get("limite", str(DEFAULT_LOTES_CONSULTA))
+    origen = request.args.get("origen")
+    listado = listar_lotes_chunks_etapa_5(limite=limite, origen_filtro=origen)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_QUINTA,
+            "consulta": listado,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
