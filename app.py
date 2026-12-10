@@ -5994,6 +5994,754 @@ def ruta_historial_etapa_7():
             "consulta": listado,
         }
     )
+from collections import deque
+
+# ==============================================================================
+# C-PRO-FRACTAL - ETAPA 8: APERTURA DE BLOQUE 2, CLASIFICACION DE DOMINIOS
+# ==============================================================================
+# Modulo de la Etapa 8 del motor C-Pro-Fractal (inicio del Bloque 2).
+# Disenado para insertarse ARRIBA del bloque `if __name__ == "__main__":`
+# de `app.py` (sin repetir `if __name__`).
+#
+# Responsabilidades de esta etapa:
+#   1. Abrir el Bloque 2 (Etapas 8 a 14) clasificando automaticamente cada
+#      entrada o esqueleto en dominios semanticos/tecnicos ligeros (codigo,
+#      datos_tabulares, geologia_energia, texto_operativo, consulta_general)
+#      sin dependencias pesadas ni modelos externos.
+#   2. Calcular pesos y afinidades por dominio para ajustar prioridades de
+#      memoria, retencion y enrutamiento en instancias ligeras.
+#   3. Persistir clasificaciones y perfiles de dominio en SQLite
+#      (`clasificaciones_etapa8` y `estadisticas_dominios_etapa8`) con
+#      contadores de frecuencia y promedio de confianza.
+#   4. Exponer rutas HTTP `/etapa-8`, `/etapa-8/clasificar`,
+#      `/etapa-8/dominios` y `/etapa-8/lote` integradas con el log,
+#      auditoria y bases de etapas previas.
+# ==============================================================================
+
+ETAPA_OCTAVA: int = 8
+BLOQUE_SEGUNDO: int = 2
+DB_FILE_ETAPA_8: Path = DATA_DIR / "c_pro_fractal_etapa8.sqlite3"
+
+MAX_CLASIFICACIONES_CONSULTA: int = 200
+DEFAULT_CLASIFICACIONES_CONSULTA: int = 25
+MAX_LOTE_CLASIFICACION: int = 50
+MAX_HISTORIAL_ETAPA_8: int = 100
+
+DOMINIO_CODIGO: str = "codigo_y_sistemas"
+DOMINIO_DATOS: str = "datos_y_metricas"
+DOMINIO_GEOLOGIA_ENERGIA: str = "geologia_y_energia"
+DOMINIO_TEXTO_OPERATIVO: str = "texto_operativo"
+DOMINIO_GENERAL: str = "consulta_general"
+
+_LOCK_DB_ETAPA_8 = threading.RLock()
+_VENTANA_CLASIFICACIONES_ETAPA_8: deque = deque(maxlen=MAX_HISTORIAL_ETAPA_8)
+
+_PALABRAS_DOMINIO: Dict[str, List[str]] = {
+    DOMINIO_CODIGO: [
+        "def ",
+        "class ",
+        "import ",
+        "return ",
+        "flask",
+        "sqlite",
+        "json",
+        "api",
+        "endpoint",
+        "script",
+        "error",
+        "exception",
+        "python",
+        "html",
+        "http",
+        "route",
+        "token",
+        "hash",
+    ],
+    DOMINIO_DATOS: [
+        "promedio",
+        "porcentaje",
+        "metrica",
+        "metricas",
+        "estadistica",
+        "tabla",
+        "columna",
+        "fila",
+        "total",
+        "maximo",
+        "minimo",
+        "lote",
+        "chunk",
+        "ahorro",
+        "costo",
+        "frecuencia",
+    ],
+    DOMINIO_GEOLOGIA_ENERGIA: [
+        "petroleo",
+        "crudo",
+        "gas",
+        "hidrocarburo",
+        "hidrocarburos",
+        "cuenca",
+        "sedimentaria",
+        "yacimiento",
+        "trampa",
+        "api",
+        "refinacion",
+        "upstream",
+        "midstream",
+        "downstream",
+        "geologia",
+        "barril",
+        "pozo",
+    ],
+    DOMINIO_TEXTO_OPERATIVO: [
+        "paso",
+        "etapa",
+        "bloque",
+        "proceso",
+        "procedimiento",
+        "instruccion",
+        "instrucciones",
+        "verificar",
+        "validar",
+        "guardar",
+        "respaldo",
+        "auditoria",
+        "estado",
+        "configuracion",
+    ],
+}
+
+_PATRONES_TECNICOS_CODIGO = re.compile(
+    r"(\{\{[A-Z0-9_]+\}\}|`[^`]+`|->|==|!=|<=|>=|\bdef\s+\w+|\bSELECT\b|\bCREATE\s+TABLE\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class PuntuacionDominio:
+    dominio: str
+    puntaje: float
+    coincidencias: List[str]
+
+
+@dataclass
+class ResultadoClasificacionEtapa8:
+    dominio_principal: str
+    dominio_secundario: str
+    confianza: float
+    es_mixto: bool
+    huella_canonica: str
+    huella_esqueleto: str
+    puntuaciones: List[Dict[str, Any]]
+    perfil_retencion: Dict[str, Any]
+    clasificacion_id: int = 0
+    persistido_en: str = ""
+    clasificado_utc: str = ""
+
+
+@dataclass
+class RegistroClasificacionSQLite:
+    id: int
+    dominio_principal: str
+    dominio_secundario: str
+    confianza: float
+    es_mixto: int
+    origen: str
+    etiqueta: str
+    huella_canonica: str
+    huella_esqueleto: str
+    longitud_chars: int
+    registrado_utc: str
+
+
+# ==============================================================================
+# MOTOR HEURISTICO LIGERO DE CLASIFICACION POR DOMINIO
+# ==============================================================================
+
+def _perfil_retencion_por_dominio(dominio: str, puntaje_complejidad: float = 10.0) -> Dict[str, Any]:
+    """Define parametros sugeridos de cache/retencion segun el dominio detectado."""
+    if dominio == DOMINIO_CODIGO:
+        ttl_sugerido = 7200
+        prioridad_cache = "alta"
+        conservar_esqueleto = True
+    elif dominio == DOMINIO_GEOLOGIA_ENERGIA:
+        ttl_sugerido = 5400
+        prioridad_cache = "alta"
+        conservar_esqueleto = True
+    elif dominio == DOMINIO_DATOS:
+        ttl_sugerido = 3600
+        prioridad_cache = "media_alta"
+        conservar_esqueleto = True
+    elif dominio == DOMINIO_TEXTO_OPERATIVO:
+        ttl_sugerido = 3600
+        prioridad_cache = "media"
+        conservar_esqueleto = True
+    else:
+        ttl_sugerido = 1800
+        prioridad_cache = "estandar"
+        conservar_esqueleto = False
+
+    if puntaje_complejidad >= 70.0:
+        ttl_sugerido = int(ttl_sugerido * 1.25)
+
+    return {
+        "dominio": dominio,
+        "ttl_cache_sugerido_seg": ttl_sugerido,
+        "prioridad_cache": prioridad_cache,
+        "conservar_esqueleto_fractal": conservar_esqueleto,
+    }
+
+
+def clasificar_texto_en_dominios_etapa_8(texto_crudo: Any) -> Dict[str, Any]:
+    """Evalua afinidad con dominios predefinidos de forma determinista y rapida."""
+    norm = analizar_y_normalizar_texto(texto_crudo)
+    ext = extraer_esqueleto_y_variables(norm.texto_limpio)
+    texto_busqueda = f"{norm.texto_canonico}\n{norm.texto_limpio.lower()}"
+
+    puntuaciones_obj: List[PuntuacionDominio] = []
+
+    for dominio, terminos in _PALABRAS_DOMINIO.items():
+        hallados: List[str] = []
+        puntos = 0.0
+        for term in terminos:
+            term_norm = term.lower()
+            if term_norm in texto_busqueda:
+                hallados.append(term)
+                puntos += 1.5 if len(term_norm) >= 6 else 1.0
+
+        if dominio == DOMINIO_CODIGO:
+            matches_cod = _PATRONES_TECNICOS_CODIGO.findall(norm.texto_limpio)
+            if matches_cod:
+                puntos += min(4.0, len(matches_cod) * 0.8)
+                hallados.append(f"patron_tecnico({len(matches_cod)})")
+
+        puntuaciones_obj.append(
+            PuntuacionDominio(
+                dominio=dominio,
+                puntaje=round(puntos, 2),
+                coincidencias=hallados[:10],
+            )
+        )
+
+    puntuaciones_obj.sort(key=lambda item: (-item.puntaje, item.dominio))
+
+    mejor = puntuaciones_obj[0]
+    segundo = puntuaciones_obj[1] if len(puntuaciones_obj) > 1 else PuntuacionDominio(
+        dominio=DOMINIO_GENERAL, puntaje=0.0, coincidencias=[]
+    )
+
+    if mejor.puntaje <= 0.0:
+        dominio_principal = DOMINIO_GENERAL
+        dominio_secundario = DOMINIO_TEXTO_OPERATIVO
+        confianza = 0.65
+        es_mixto = False
+    else:
+        dominio_principal = mejor.dominio
+        dominio_secundario = segundo.dominio if segundo.puntaje > 0 else DOMINIO_GENERAL
+        total_puntos = sum(max(0.0, p.puntaje) for p in puntuaciones_obj)
+        proporcion = (mejor.puntaje / total_puntos) if total_puntos > 0 else 0.5
+        confianza = round(min(0.99, max(0.55, 0.55 + (proporcion * 0.44))), 2)
+        es_mixto = bool(segundo.puntaje > 0 and (segundo.puntaje / mejor.puntaje) >= 0.65)
+
+    evaluacion_esf = evaluar_esfuerzo_entrada(norm.texto_limpio, extraccion=ext)
+    perfil = _perfil_retencion_por_dominio(
+        dominio_principal,
+        puntaje_complejidad=evaluacion_esf.puntaje_complejidad,
+    )
+
+    return {
+        "dominio_principal": dominio_principal,
+        "dominio_secundario": dominio_secundario,
+        "confianza": confianza,
+        "es_mixto": es_mixto,
+        "longitud_chars": norm.longitud_original,
+        "huella_canonica": norm.huella_canonica,
+        "huella_esqueleto": ext.huella_esqueleto,
+        "puntuaciones": [asdict(p) for p in puntuaciones_obj],
+        "perfil_retencion": perfil,
+    }
+
+
+# ==============================================================================
+# PERSISTENCIA Y CONSULTA DE DOMINIOS EN SQLITE (ETAPA 8)
+# ==============================================================================
+
+def _abrir_conexion_sqlite_etapa8() -> sqlite3.Connection:
+    """Abre conexion SQLite dedicada a clasificaciones de dominio en modo WAL."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(DB_FILE_ETAPA_8),
+        timeout=DB_TIMEOUT_SEGUNDOS,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _crear_esquema_sqlite_etapa8(conn: sqlite3.Connection) -> None:
+    """Crea tablas e indices de clasificaciones y dominios para la Etapa 8."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS clasificaciones_etapa8 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dominio_principal TEXT NOT NULL,
+            dominio_secundario TEXT NOT NULL,
+            confianza REAL NOT NULL DEFAULT 0.5,
+            es_mixto INTEGER NOT NULL DEFAULT 0,
+            origen TEXT NOT NULL DEFAULT 'general',
+            etiqueta TEXT NOT NULL DEFAULT 'clasificacion_etapa8',
+            huella_canonica TEXT NOT NULL DEFAULT '',
+            huella_esqueleto TEXT NOT NULL DEFAULT '',
+            longitud_chars INTEGER NOT NULL DEFAULT 0,
+            detalle_json TEXT NOT NULL,
+            registrado_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS estadisticas_dominios_etapa8 (
+            dominio TEXT PRIMARY KEY,
+            total_entradas INTEGER NOT NULL DEFAULT 0,
+            total_mixtas INTEGER NOT NULL DEFAULT 0,
+            suma_confianza REAL NOT NULL DEFAULT 0.0,
+            ultimo_registro_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_clasif8_dominio
+        ON clasificaciones_etapa8 (dominio_principal, id DESC);
+        """
+    )
+    conn.commit()
+
+
+def inicializar_base_etapa_8() -> Dict[str, Any]:
+    """Inicializa la base SQLite de la Etapa 8 y devuelve su estado."""
+    with _LOCK_DB_ETAPA_8:
+        conn = _abrir_conexion_sqlite_etapa8()
+        try:
+            _crear_esquema_sqlite_etapa8(conn)
+            version_sqlite = conn.execute("SELECT sqlite_version();").fetchone()[0]
+            modo_journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            total_clasif = conn.execute(
+                "SELECT COUNT(*) FROM clasificaciones_etapa8;"
+            ).fetchone()[0]
+            filas_dom = conn.execute(
+                """
+                SELECT dominio, total_entradas, total_mixtas, suma_confianza, ultimo_registro_utc
+                FROM estadisticas_dominios_etapa8
+                ORDER BY total_entradas DESC, dominio ASC;
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+    resumen_dominios = []
+    for f in filas_dom:
+        tot = int(f["total_entradas"])
+        prom_conf = round(float(f["suma_confianza"]) / tot, 2) if tot > 0 else 0.0
+        resumen_dominios.append(
+            {
+                "dominio": str(f["dominio"]),
+                "total_entradas": tot,
+                "total_mixtas": int(f["total_mixtas"]),
+                "promedio_confianza": prom_conf,
+                "ultimo_registro_utc": str(f["ultimo_registro_utc"]),
+            }
+        )
+
+    info = {
+        "etapa": ETAPA_OCTAVA,
+        "bloque_actual": BLOQUE_SEGUNDO,
+        "archivo_db": str(DB_FILE_ETAPA_8),
+        "existe_db": DB_FILE_ETAPA_8.exists(),
+        "tamano_bytes": DB_FILE_ETAPA_8.stat().st_size if DB_FILE_ETAPA_8.exists() else 0,
+        "sqlite_version": version_sqlite,
+        "journal_mode": modo_journal,
+        "total_clasificaciones_registradas": int(total_clasif),
+        "dominios": resumen_dominios,
+        "inicializado_utc": obtener_timestamp_utc(),
+    }
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_OCTAVA} (Bloque {BLOQUE_SEGUNDO}) dominios-SQLite lista "
+            f"(clasificaciones={info['total_clasificaciones_registradas']})."
+        ),
+        nivel="INFO",
+        categoria="DOMINIOS_ETAPA8",
+        metadatos=info,
+    )
+    return info
+
+
+def registrar_clasificacion_etapa_8(
+    texto_crudo: Any,
+    origen: str = "general",
+    etiqueta: str = "clasificacion_etapa8",
+) -> ResultadoClasificacionEtapa8:
+    """Clasifica un texto en dominios y persiste el evento y contadores en SQLite."""
+    analisis = clasificar_texto_en_dominios_etapa_8(texto_crudo)
+    origen_limpio = (str(origen or "general").strip() or "general")[:64]
+    etiqueta_limpia = (str(etiqueta or "clasificacion_etapa8").strip() or "clasificacion_etapa8")[:64]
+    ahora_utc = obtener_timestamp_utc()
+
+    dom_prin = str(analisis["dominio_principal"])
+    dom_sec = str(analisis["dominio_secundario"])
+    conf = float(analisis["confianza"])
+    mixto_int = 1 if analisis["es_mixto"] else 0
+    long_chars = int(analisis["longitud_chars"])
+
+    with _LOCK_DB_ETAPA_8:
+        conn = _abrir_conexion_sqlite_etapa8()
+        try:
+            _crear_esquema_sqlite_etapa8(conn)
+            cur = conn.execute(
+                """
+                INSERT INTO clasificaciones_etapa8 (
+                    dominio_principal,
+                    dominio_secundario,
+                    confianza,
+                    es_mixto,
+                    origen,
+                    etiqueta,
+                    huella_canonica,
+                    huella_esqueleto,
+                    longitud_chars,
+                    detalle_json,
+                    registrado_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    dom_prin,
+                    dom_sec,
+                    conf,
+                    mixto_int,
+                    origen_limpio,
+                    etiqueta_limpia,
+                    str(analisis["huella_canonica"]),
+                    str(analisis["huella_esqueleto"]),
+                    long_chars,
+                    json.dumps(analisis, ensure_ascii=False),
+                    ahora_utc,
+                ),
+            )
+            clasif_id = int(cur.lastrowid)
+
+            conn.execute(
+                """
+                INSERT INTO estadisticas_dominios_etapa8 (
+                    dominio, total_entradas, total_mixtas, suma_confianza, ultimo_registro_utc
+                ) VALUES (?, 1, ?, ?, ?)
+                ON CONFLICT(dominio) DO UPDATE SET
+                    total_entradas = total_entradas + 1,
+                    total_mixtas = total_mixtas + excluded.total_mixtas,
+                    suma_confianza = suma_confianza + excluded.suma_confianza,
+                    ultimo_registro_utc = excluded.ultimo_registro_utc;
+                """,
+                (dom_prin, mixto_int, conf, ahora_utc),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    resultado = ResultadoClasificacionEtapa8(
+        dominio_principal=dom_prin,
+        dominio_secundario=dom_sec,
+        confianza=conf,
+        es_mixto=bool(analisis["es_mixto"]),
+        huella_canonica=str(analisis["huella_canonica"]),
+        huella_esqueleto=str(analisis["huella_esqueleto"]),
+        puntuaciones=list(analisis["puntuaciones"]),
+        perfil_retencion=dict(analisis["perfil_retencion"]),
+        clasificacion_id=clasif_id,
+        persistido_en=str(DB_FILE_ETAPA_8),
+        clasificado_utc=ahora_utc,
+    )
+
+    _VENTANA_CLASIFICACIONES_ETAPA_8.append(
+        {
+            "clasificacion_id": clasif_id,
+            "dominio_principal": dom_prin,
+            "confianza": conf,
+            "es_mixto": bool(analisis["es_mixto"]),
+            "registrado_utc": ahora_utc,
+        }
+    )
+
+    escribir_evento_log(
+        mensaje=(
+            f"Etapa {ETAPA_OCTAVA} clasificacion_id={clasif_id} "
+            f"dominio='{dom_prin}' confianza={conf}"
+        ),
+        nivel="INFO",
+        categoria="CLASIFICACION_ETAPA8",
+        metadatos={
+            "clasificacion_id": clasif_id,
+            "dominio_principal": dom_prin,
+            "confianza": conf,
+        },
+    )
+    return resultado
+
+
+def listar_clasificaciones_etapa_8(
+    limite: int = DEFAULT_CLASIFICACIONES_CONSULTA,
+    dominio_filtro: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lista clasificaciones recientes y el resumen acumulado por dominio."""
+    limite_seguro = parsear_entero_seguro(
+        limite,
+        defecto=DEFAULT_CLASIFICACIONES_CONSULTA,
+        minimo=1,
+        maximo=MAX_CLASIFICACIONES_CONSULTA,
+    )
+    dom_limpio = str(dominio_filtro).strip().lower() if dominio_filtro else ""
+
+    with _LOCK_DB_ETAPA_8:
+        conn = _abrir_conexion_sqlite_etapa8()
+        try:
+            _crear_esquema_sqlite_etapa8(conn)
+            if dom_limpio:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM clasificaciones_etapa8
+                    WHERE dominio_principal = ?
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (dom_limpio, limite_seguro),
+                ).fetchall()
+            else:
+                filas = conn.execute(
+                    """
+                    SELECT *
+                    FROM clasificaciones_etapa8
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (limite_seguro,),
+                ).fetchall()
+
+            filas_dom = conn.execute(
+                """
+                SELECT dominio, total_entradas, total_mixtas, suma_confianza, ultimo_registro_utc
+                FROM estadisticas_dominios_etapa8
+                ORDER BY total_entradas DESC, dominio ASC;
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+    registros = [
+        asdict(
+            RegistroClasificacionSQLite(
+                id=int(f["id"]),
+                dominio_principal=str(f["dominio_principal"]),
+                dominio_secundario=str(f["dominio_secundario"]),
+                confianza=float(f["confianza"]),
+                es_mixto=int(f["es_mixto"]),
+                origen=str(f["origen"]),
+                etiqueta=str(f["etiqueta"]),
+                huella_canonica=str(f["huella_canonica"]),
+                huella_esqueleto=str(f["huella_esqueleto"]),
+                longitud_chars=int(f["longitud_chars"]),
+                registrado_utc=str(f["registrado_utc"]),
+            )
+        )
+        for f in filas
+    ]
+
+    dominios_agg = []
+    for fd in filas_dom:
+        tot = int(fd["total_entradas"])
+        dominios_agg.append(
+            {
+                "dominio": str(fd["dominio"]),
+                "total_entradas": tot,
+                "total_mixtas": int(fd["total_mixtas"]),
+                "promedio_confianza": round(float(fd["suma_confianza"]) / tot, 2) if tot > 0 else 0.0,
+                "ultimo_registro_utc": str(fd["ultimo_registro_utc"]),
+            }
+        )
+
+    return {
+        "etapa": ETAPA_OCTAVA,
+        "bloque_actual": BLOQUE_SEGUNDO,
+        "archivo_db": str(DB_FILE_ETAPA_8),
+        "filtro_dominio": dom_limpio or None,
+        "limite_solicitado": limite_seguro,
+        "estadisticas_por_dominio": dominios_agg,
+        "clasificaciones_devueltas": len(registros),
+        "clasificaciones": registros,
+    }
+
+
+ESTADO_ETAPA_8: Dict[str, Any] = inicializar_base_etapa_8()
+
+
+# ==============================================================================
+# RUTAS HTTP DE LA ETAPA 8
+# ==============================================================================
+
+@app.route("/etapa-8", methods=["GET"])
+def ruta_etapa_8():
+    """Devuelve estado y estadisticas de dominios del inicio del Bloque 2."""
+    info = inicializar_base_etapa_8()
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_OCTAVA,
+            "bloque": BLOQUE_SEGUNDO,
+            "dominios_soportados": [
+                DOMINIO_CODIGO,
+                DOMINIO_DATOS,
+                DOMINIO_GEOLOGIA_ENERGIA,
+                DOMINIO_TEXTO_OPERATIVO,
+                DOMINIO_GENERAL,
+            ],
+            "estado_base": info,
+            "ventana_reciente": list(_VENTANA_CLASIFICACIONES_ETAPA_8)[-15:],
+            "rutas_etapa_8": [
+                "/etapa-8",
+                "/etapa-8/clasificar",
+                "/etapa-8/dominios",
+                "/etapa-8/lote",
+            ],
+        }
+    )
+
+
+@app.route("/etapa-8/clasificar", methods=["POST", "GET"])
+def ruta_clasificar_etapa_8():
+    """Clasifica un texto en dominios y guarda el resultado en SQLite."""
+    texto = ""
+    origen = "api"
+    etiqueta = "clasificacion_etapa8"
+
+    if request.method == "POST":
+        datos = request.get_json(silent=True)
+        if isinstance(datos, dict):
+            texto = datos.get("texto", "")
+            origen = str(datos.get("origen", "api"))
+            etiqueta = str(datos.get("etiqueta", "clasificacion_etapa8"))
+        elif request.form and "texto" in request.form:
+            texto = request.form.get("texto", "")
+            origen = str(request.form.get("origen", "form"))
+        elif request.data:
+            texto = request.data.decode("utf-8", errors="replace")
+    else:
+        texto = request.args.get("texto", "")
+        origen = str(request.args.get("origen", "query"))
+        etiqueta = str(request.args.get("etiqueta", "clasificacion_etapa8"))
+
+    if not str(texto or "").strip():
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_OCTAVA,
+                "mensaje": "Debes enviar un campo 'texto' no vacio para clasificar.",
+            },
+            codigo_http=400,
+        )
+
+    res = registrar_clasificacion_etapa_8(
+        texto_crudo=texto,
+        origen=origen,
+        etiqueta=etiqueta,
+    )
+    escribir_auditoria(
+        accion="CLASIFICACION_DOMINIO_ETAPA8",
+        detalle=(
+            f"Clasificacion_id={res.clasificacion_id}, "
+            f"dominio={res.dominio_principal}, confianza={res.confianza}"
+        ),
+        metadatos={
+            "clasificacion_id": res.clasificacion_id,
+            "dominio_principal": res.dominio_principal,
+        },
+    )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_OCTAVA,
+            "bloque": BLOQUE_SEGUNDO,
+            "clasificacion": asdict(res),
+        }
+    )
+
+
+@app.route("/etapa-8/dominios", methods=["GET"])
+def ruta_dominios_etapa_8():
+    """Lista las clasificaciones registradas y los contadores por dominio."""
+    limite = request.args.get("limite", str(DEFAULT_CLASIFICACIONES_CONSULTA))
+    dominio = request.args.get("dominio")
+    consulta = listar_clasificaciones_etapa_8(limite=limite, dominio_filtro=dominio)
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_OCTAVA,
+            "consulta": consulta,
+        }
+    )
+
+
+@app.route("/etapa-8/lote", methods=["POST"])
+def ruta_lote_clasificacion_etapa_8():
+    """Clasifica una lista de textos en lote y devuelve la distribucion."""
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict) or not isinstance(datos.get("textos"), list):
+        return _responder_json(
+            {
+                "estado": "error",
+                "codigo": 400,
+                "etapa": ETAPA_OCTAVA,
+                "mensaje": "Debes enviar un JSON con la clave 'textos' como lista.",
+            },
+            codigo_http=400,
+        )
+
+    textos_raw = datos.get("textos", [])[:MAX_LOTE_CLASIFICACION]
+    origen = str(datos.get("origen", "lote_dominios"))
+    etiqueta = str(datos.get("etiqueta", "lote_clasificacion_etapa8"))
+
+    resultados: List[Dict[str, Any]] = []
+    conteo_dom: Dict[str, int] = {}
+
+    for item in textos_raw:
+        if not str(item or "").strip():
+            continue
+        res_item = registrar_clasificacion_etapa_8(
+            texto_crudo=item,
+            origen=origen,
+            etiqueta=etiqueta,
+        )
+        resultados.append(asdict(res_item))
+        conteo_dom[res_item.dominio_principal] = (
+            conteo_dom.get(res_item.dominio_principal, 0) + 1
+        )
+
+    return _responder_json(
+        {
+            "estado": "ok",
+            "etapa": ETAPA_OCTAVA,
+            "bloque": BLOQUE_SEGUNDO,
+            "total_procesados": len(resultados),
+            "distribucion_dominios": conteo_dom,
+            "resultados": resultados,
+        }
+    )
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
