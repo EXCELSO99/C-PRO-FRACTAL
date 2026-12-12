@@ -6742,6 +6742,970 @@ def ruta_lote_clasificacion_etapa_8():
             "resultados": resultados,
         }
     )
+# ==============================================================================
+# PARTE 9: MOTOR FRACTAL PROCEDURAL PARA MURPHY-CORE SUPAPLEX RETRO
+# Insertar encima de `if __name__ == "__main__":` en app.py
+# ==============================================================================
+
+import math
+import json
+from flask import Response, jsonify, request
+
+PARTE_NOVENA: int = 9
+MOTOR_FRACTAL_NOMBRE: str = "MC-FRACTAL-ENGINE-V9"
+
+FRACTAL_PALETAS = {
+    "clasico": {
+        "nombre": "Supaplex Clásico CRT",
+        "fondo": "#070b14",
+        "panel": "#101827",
+        "borde": "#26354d",
+        "acento": "#38bdf8",
+        "murphy": "#facc15",
+        "infotron": "#38bdf8",
+        "zonk": "#94a3b8",
+        "base": "#475569",
+        "pared": "#e11d48",
+        "salida": "#22c55e",
+        "tijera": "#f97316",
+        "port": "#a855f7",
+        "texto": "#f8fafc",
+    },
+    "nebulosa": {
+        "nombre": "Nebulosa Fractálica",
+        "fondo": "#090514",
+        "panel": "#150d29",
+        "borde": "#3b236e",
+        "acento": "#c084fc",
+        "murphy": "#fde047",
+        "infotron": "#22d3ee",
+        "zonk": "#cbd5e1",
+        "base": "#4c1d95",
+        "pared": "#fb7185",
+        "salida": "#4ade80",
+        "tijera": "#fb923c",
+        "port": "#e879f9",
+        "texto": "#f5f3ff",
+    },
+    "amara": {
+        "nombre": "Cobre & Circuito",
+        "fondo": "#0c0a07",
+        "panel": "#1c1610",
+        "borde": "#4a3723",
+        "acento": "#f59e0b",
+        "murphy": "#fef08a",
+        "infotron": "#38bdf8",
+        "zonk": "#a8a29e",
+        "base": "#574128",
+        "pared": "#ef4444",
+        "salida": "#10b981",
+        "tijera": "#f97316",
+        "port": "#ec4899",
+        "texto": "#fafaf9",
+    },
+}
+
+FRACTAL_PRESETS = {
+    "mandelbrot_laberinto": {
+        "titulo": "Laberinto Mandelbrot",
+        "modo": "mandelbrot",
+        "semilla": 101,
+        "iteraciones": 36,
+        "escala": 2.75,
+        "centro_x": -0.52,
+        "centro_y": 0.0,
+        "densidad_zonks": 0.16,
+        "densidad_infotrones": 0.18,
+        "densidad_tijeras": 0.04,
+        "simetria": "espejo_x",
+        "suavizado": True,
+    },
+    "julia_nucleo": {
+        "titulo": "Núcleo Julia Cuántico",
+        "modo": "julia",
+        "semilla": 202,
+        "iteraciones": 40,
+        "escala": 3.1,
+        "centro_x": 0.0,
+        "centro_y": 0.0,
+        "julia_cr": -0.7269,
+        "julia_ci": 0.1889,
+        "densidad_zonks": 0.18,
+        "densidad_infotrones": 0.20,
+        "densidad_tijeras": 0.05,
+        "simetria": "cuadrante",
+        "suavizado": True,
+    },
+    "sierpinski_fortaleza": {
+        "titulo": "Fortaleza Sierpinski",
+        "modo": "sierpinski",
+        "semilla": 303,
+        "iteraciones": 32,
+        "escala": 2.5,
+        "centro_x": 0.0,
+        "centro_y": 0.0,
+        "densidad_zonks": 0.14,
+        "densidad_infotrones": 0.22,
+        "densidad_tijeras": 0.04,
+        "simetria": "ninguna",
+        "suavizado": False,
+    },
+    "ondas_armonicas": {
+        "titulo": "Ondas Armónicas Retro",
+        "modo": "armonico",
+        "semilla": 404,
+        "iteraciones": 28,
+        "escala": 3.4,
+        "centro_x": 0.15,
+        "centro_y": -0.1,
+        "densidad_zonks": 0.17,
+        "densidad_infotrones": 0.19,
+        "densidad_tijeras": 0.06,
+        "simetria": "espejo_y",
+        "suavizado": True,
+    },
+}
+
+
+def _hash_coordenada(x: int, y: int, semilla: int) -> float:
+    n = (x * 374761393 + y * 668265263 + semilla * 1442695041) & 0xFFFFFFFF
+    n = (n ^ (n >> 13)) * 1274126177 & 0xFFFFFFFF
+    n = n ^ (n >> 16)
+    return (n & 0xFFFFFF) / float(0xFFFFFF)
+
+
+def _valor_fractal_celda(
+    col: int,
+    fila: int,
+    ancho: int,
+    alto: int,
+    modo: str,
+    semilla: int,
+    iteraciones: int,
+    escala: float,
+    centro_x: float,
+    centro_y: float,
+    julia_cr: float,
+    julia_ci: float,
+    suavizado: bool,
+) -> float:
+    nx = ((col / max(1, ancho - 1)) - 0.5) * escala + centro_x
+    ny = ((fila / max(1, alto - 1)) - 0.5) * escala + centro_y
+
+    if modo == "sierpinski":
+        sx = abs(col + (semilla % 17))
+        sy = abs(fila + (semilla % 29))
+        and_val = (sx & sy) % max(2, (iteraciones % 11) + 2)
+        base = 1.0 - (and_val / max(1.0, float((iteraciones % 11) + 2)))
+        ruido = _hash_coordenada(col, fila, semilla) * 0.12
+        return max(0.0, min(1.0, base * 0.88 + ruido))
+
+    if modo == "armonico":
+        frec = 1.6 + (semilla % 7) * 0.35
+        onda1 = math.sin(nx * frec * math.pi + semilla * 0.1)
+        onda2 = math.cos(ny * frec * math.pi - semilla * 0.13)
+        ondas3 = math.sin((nx * nx + ny * ny) * (1.5 + (iteraciones % 9) * 0.25) * math.pi)
+        val = (onda1 * 0.4 + onda2 * 0.4 + ondas3 * 0.2 + 1.0) * 0.5
+        ruido = _hash_coordenada(col, fila, semilla) * 0.08
+        return max(0.0, min(1.0, val * 0.92 + ruido))
+
+    if modo == "julia":
+        zr, zi = nx, ny
+        cr, ci = julia_cr, julia_ci
+    else:
+        zr, zi = 0.0, 0.0
+        cr, ci = nx, ny
+
+    max_iter = max(8, min(120, iteraciones))
+    escapo = max_iter
+    mag2 = 0.0
+
+    for i in range(max_iter):
+        zr2 = zr * zr
+        zi2 = zi * zi
+        mag2 = zr2 + zi2
+        if mag2 > 4.0:
+            escapo = i
+            break
+        nuevo_zr = zr2 - zi2 + cr
+        zi = 2.0 * zr * zi + ci
+        zr = nuevo_zr
+
+    if escapo >= max_iter:
+        return 0.0
+
+    if suavizado and mag2 > 1.0:
+        log_zn = math.log(mag2) * 0.5
+        nu = math.log(max(1e-9, log_zn / math.log(2.0))) / math.log(2.0)
+        suave = max(0.0, min(float(max_iter), escapo + 1.0 - nu))
+        return max(0.0, min(1.0, suave / float(max_iter)))
+
+    return max(0.0, min(1.0, escapo / float(max_iter)))
+
+
+def _aplicar_simetria(col: int, fila: int, ancho: int, alto: int, simetria: str):
+    if simetria == "espejo_x":
+        c = col if col < ancho // 2 else (ancho - 1 - col)
+        return c, fila
+    if simetria == "espejo_y":
+        f = fila if fila < alto // 2 else (alto - 1 - fila)
+        return col, f
+    if simetria == "cuadrante":
+        c = col if col < ancho // 2 else (ancho - 1 - col)
+        f = fila if fila < alto // 2 else (alto - 1 - fila)
+        return c, f
+    return col, fila
+
+
+def generar_mapa_fractal(
+    ancho: int = 32,
+    alto: int = 20,
+    modo: str = "mandelbrot",
+    semilla: int = 101,
+    iteraciones: int = 36,
+    escala: float = 2.75,
+    centro_x: float = -0.52,
+    centro_y: float = 0.0,
+    julia_cr: float = -0.7269,
+    julia_ci: float = 0.1889,
+    densidad_zonks: float = 0.16,
+    densidad_infotrones: float = 0.18,
+    densidad_tijeras: float = 0.04,
+    simetria: str = "espejo_x",
+    suavizado: bool = True,
+) -> dict:
+    """
+    Genera una matriz de celdas compatible con Supaplex usando un motor fractal:
+      0 = vacío
+      1 = base / tierra
+      2 = zonk (piedra / esfera metálica)
+      3 = infotron (recolectable)
+      4 = pared / borde metálico
+      5 = salida (exit)
+      6 = tijera / enemigo
+      7 = puerto / energía
+      8 = murphy (jugador)
+    """
+    ancho = max(16, min(64, int(ancho)))
+    alto = max(12, min(40, int(alto)))
+    modo_valido = modo if modo in ("mandelbrot", "julia", "sierpinski", "armonico") else "mandelbrot"
+
+    grid = [[1 for _ in range(ancho)] for _ in range(alto)]
+    campo_fractal = [[0.0 for _ in range(ancho)] for _ in range(alto)]
+
+    for fila in range(alto):
+        for col in range(ancho):
+            if fila == 0 or fila == alto - 1 or col == 0 or col == ancho - 1:
+                grid[fila][col] = 4
+                continue
+
+            sc, sf = _aplicar_simetria(col, fila, ancho, alto, simetria)
+            val = _valor_fractal_celda(
+                col=sc,
+                fila=sf,
+                ancho=ancho,
+                alto=alto,
+                modo=modo_valido,
+                semilla=semilla,
+                iteraciones=iteraciones,
+                escala=escala,
+                centro_x=centro_x,
+                centro_y=centro_y,
+                julia_cr=julia_cr,
+                julia_ci=julia_ci,
+                suavizado=suavizado,
+            )
+            campo_fractal[fila][col] = round(val, 4)
+            rnd = _hash_coordenada(col, fila, semilla + 7919)
+
+            if val >= 0.78:
+                grid[fila][col] = 4 if rnd < 0.72 else 7
+            elif val >= 0.56:
+                if rnd < densidad_zonks:
+                    grid[fila][col] = 2
+                elif rnd < densidad_zonks + densidad_infotrones:
+                    grid[fila][col] = 3
+                else:
+                    grid[fila][col] = 1
+            elif val >= 0.30:
+                if rnd < densidad_infotrones * 1.15:
+                    grid[fila][col] = 3
+                elif rnd < densidad_infotrones * 1.15 + densidad_tijeras:
+                    grid[fila][col] = 6
+                elif rnd < 0.45:
+                    grid[fila][col] = 0
+                else:
+                    grid[fila][col] = 1
+            else:
+                if rnd < 0.52:
+                    grid[fila][col] = 0
+                elif rnd < 0.52 + densidad_zonks * 0.85:
+                    grid[fila][col] = 2
+                else:
+                    grid[fila][col] = 1
+
+    inicio_x, inicio_y = 2, 2
+    salida_x, salida_y = ancho - 3, alto - 3
+
+    for dy in range(-1, 2):
+        for dx in range(-1, 2):
+            yy, xx = inicio_y + dy, inicio_x + dx
+            if 1 <= yy < alto - 1 and 1 <= xx < ancho - 1:
+                grid[yy][xx] = 0
+
+    for dy in range(-1, 2):
+        for dx in range(-1, 2):
+            yy, xx = salida_y + dy, salida_x + dx
+            if 1 <= yy < alto - 1 and 1 <= xx < ancho - 1:
+                grid[yy][xx] = 0
+
+    # Garantizar corredor despejado entre inicio y salida
+    cx, cy = inicio_x, inicio_y
+    while cx != salida_x:
+        if 1 <= cy < alto - 1 and 1 <= cx < ancho - 1:
+            grid[cy][cx] = 0
+            if cy - 1 >= 1 and grid[cy - 1][cx] == 2:
+                grid[cy - 1][cx] = 1
+        cx += 1 if cx < salida_x else -1
+
+    while cy != salida_y:
+        if 1 <= cy < alto - 1 and 1 <= salida_x < ancho - 1:
+            grid[cy][salida_x] = 0
+        cy += 1 if cy < salida_y else -1
+
+    # Asegurar al menos 6 infotrones distribuidos
+    infotrones_pos = []
+    for f in range(1, alto - 1):
+        for c in range(1, ancho - 1):
+            if grid[f][c] == 3:
+                infotrones_pos.append((c, f))
+
+    if len(infotrones_pos) < 6:
+        for f in range(2, alto - 2, 2):
+            for c in range(2, ancho - 2, 3):
+                if (c, f) not in ((inicio_x, inicio_y), (salida_x, salida_y)) and grid[f][c] in (0, 1):
+                    grid[f][c] = 3
+                    infotrones_pos.append((c, f))
+                    if len(infotrones_pos) >= 8:
+                        break
+            if len(infotrones_pos) >= 8:
+                break
+
+    grid[inicio_y][inicio_x] = 8
+    grid[salida_y][salida_x] = 5
+
+    conteos = {
+        "vacio": sum(row.count(0) for row in grid),
+        "base": sum(row.count(1) for row in grid),
+        "zonk": sum(row.count(2) for row in grid),
+        "infotron": sum(row.count(3) for row in grid),
+        "pared": sum(row.count(4) for row in grid),
+        "salida": sum(row.count(5) for row in grid),
+        "tijera": sum(row.count(6) for row in grid),
+        "port": sum(row.count(7) for row in grid),
+        "murphy": sum(row.count(8) for row in grid),
+    }
+
+    return {
+        "motor": MOTOR_FRACTAL_NOMBRE,
+        "parte": PARTE_NOVENA,
+        "ancho": ancho,
+        "alto": alto,
+        "modo": modo_valido,
+        "semilla": int(semilla),
+        "iteraciones": int(iteraciones),
+        "escala": float(escala),
+        "centro_x": float(centro_x),
+        "centro_y": float(centro_y),
+        "julia_cr": float(julia_cr),
+        "julia_ci": float(julia_ci),
+        "simetria": simetria,
+        "suavizado": bool(suavizado),
+        "inicio": {"x": inicio_x, "y": inicio_y},
+        "salida": {"x": salida_x, "y": salida_y},
+        "infotrones_totales": conteos["infotron"],
+        "conteos": conteos,
+        "grid": grid,
+        "campo_fractal": campo_fractal,
+    }
+
+
+HTML_MOTOR_FRACTAL = r"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Parte 9 — Motor Fractal | Murphy-Core Supaplex Retro</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #101827;
+    --borde: #26354d;
+    --acento: #38bdf8;
+    --texto: #f8fafc;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--texto);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--borde);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .badge {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--acento);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+  }
+  .stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .stat-pill {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--borde);
+    padding: 4px 10px;
+    border-radius: 8px;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 310px;
+    gap: 12px;
+    padding: 12px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .stage-box {
+    background: var(--panel);
+    border: 1px solid var(--borde);
+    border-radius: 12px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    background: #04070d;
+    border: 1px solid var(--borde);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .controls-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .btn-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  button, select, input[type="number"] {
+    background: #0b1220;
+    color: var(--texto);
+    border: 1px solid var(--borde);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--acento); }
+  button.primario {
+    background: var(--acento);
+    color: #04101c;
+    font-weight: 700;
+    border-color: var(--acento);
+  }
+  .sidebar {
+    background: var(--panel);
+    border: 1px solid var(--borde);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ctrl-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .ctrl-row label {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--acento);
+  }
+  .dpad {
+    display: grid;
+    grid-template-columns: repeat(3, 56px);
+    grid-template-rows: repeat(2, 50px);
+    gap: 6px;
+    justify-content: center;
+    margin-top: 6px;
+  }
+  .dpad button {
+    font-size: 16px;
+    font-weight: 700;
+    border-radius: 10px;
+  }
+  .msg {
+    font-size: 12px;
+    color: var(--acento);
+    min-height: 16px;
+  }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span>MURPHY-CORE SUPAPLEX RETRO</span>
+      <span class="badge">PARTE 9 • MOTOR FRACTAL</span>
+    </div>
+    <div class="stats">
+      <div class="stat-pill">Infotrones: <strong id="hud-info">0 / 0</strong></div>
+      <div class="stat-pill">Movimientos: <strong id="hud-mov">0</strong></div>
+      <div class="stat-pill">Semilla: <strong id="hud-sem">101</strong></div>
+      <div class="stat-pill">Estado: <strong id="hud-estado">ACTIVO</strong></div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div class="stage-box">
+      <div class="canvas-wrap">
+        <canvas id="fractalCanvas" width="960" height="600"></canvas>
+      </div>
+      <div class="controls-bar">
+        <div class="btn-group">
+          <button class="primario" id="btn-regenerar">Generar Fractal</button>
+          <button id="btn-semilla-rnd">Semilla Aleatoria</button>
+          <button id="btn-reiniciar-pos">Reiniciar Posición</button>
+          <button id="btn-toggle-campo">Ver Campo Fractal</button>
+        </div>
+        <div class="msg" id="estado-msg">Usa WASD / Flechas o el pad táctil para mover a Murphy.</div>
+      </div>
+
+      <div class="dpad">
+        <button id="btn-morder" title="Comer / Limpiar">⚡</button>
+        <button id="btn-arriba">▲</button>
+        <button id="btn-soltar" title="Soltar Zonk">●</button>
+        <button id="btn-izq">◀</button>
+        <button id="btn-abajo">▼</button>
+        <button id="btn-der">▶</button>
+      </div>
+    </div>
+
+    <div class="sidebar">
+      <div class="ctrl-row">
+        <label><span>Preset Fractal</span></label>
+        <select id="sel-preset">
+          <option value="mandelbrot_laberinto">Laberinto Mandelbrot</option>
+          <option value="julia_nucleo">Núcleo Julia Cuántico</option>
+          <option value="sierpinski_fortaleza">Fortaleza Sierpinski</option>
+          <option value="ondas_armonicas">Ondas Armónicas Retro</option>
+        </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Algoritmo</span></label>
+        <select id="sel-modo">
+          <option value="mandelbrot">Mandelbrot</option>
+          <option value="julia">Conjunto de Julia</option>
+          <option value="sierpinski">Sierpinski</option>
+          <option value="armonico">Armónico</option>
+        </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Paleta Visual</span></label>
+        <select id="sel-paleta">
+          <option value="clasico">Supaplex Clásico CRT</option>
+          <option value="nebulosa">Nebulosa Fractálica</option>
+          <option value="amara">Cobre & Circuito</option>
+        </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Semilla</span><span id="val-semilla">101</span></label>
+        <input type="number" id="inp-semilla" value="101" min="1" max="999999" />
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Iteraciones</span><span id="val-iter">36</span></label>
+        <input type="range" id="rng-iter" min="8" max="96" value="36" />
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Zoom / Escala</span><span id="val-escala">2.75</span></label>
+        <input type="range" id="rng-escala" min="0.6" max="5.0" step="0.05" value="2.75" />
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Centro X</span><span id="val-cx">-0.52</span></label>
+        <input type="range" id="rng-cx" min="-2.0" max="1.5" step="0.02" value="-0.52" />
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Centro Y</span><span id="val-cy">0.00</span></label>
+        <input type="range" id="rng-cy" min="-1.5" max="1.5" step="0.02" value="0.00" />
+      </div>
+
+      <div class="ctrl-row">
+        <label><span>Simetría</span></label>
+        <select id="sel-simetria">
+          <option value="espejo_x">Espejo Horizontal (X)</option>
+          <option value="espejo_y">Espejo Vertical (Y)</option>
+          <option value="cuadrante">Cuadrante (4x)</option>
+          <option value="ninguna">Sin Simetría</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const PALETAS = __PALETAS_JSON__;
+  const PRESETS = __PRESETS_JSON__;
+
+  const canvas = document.getElementById("fractalCanvas");
+  const ctx = canvas.getContext("2d");
+
+  let estado = {
+    grid: [],
+    campo: [],
+    ancho: 32,
+    alto: 20,
+    mx: 2,
+    my: 2,
+    movimientos: 0,
+    recolectados: 0,
+    totales: 0,
+    verCampo: false,
+    paleta: "clasico",
+    victoria: false,
+    tick: 0,
+  };
+
+  function paramsActuales() {
+    return {
+      ancho: 32,
+      alto: 20,
+      modo: document.getElementById("sel-modo").value,
+      semilla: parseInt(document.getElementById("inp-semilla").value || "101", 10),
+      iteraciones: parseInt(document.getElementById("rng-iter").value || "36", 10),
+      escala: parseFloat(document.getElementById("rng-escala").value || "2.75"),
+      centro_x: parseFloat(document.getElementById("rng-cx").value || "-0.52"),
+      centro_y: parseFloat(document.getElementById("rng-cy").value || "0.0"),
+      simetria: document.getElementById("sel-simetria").value,
+      suavizado: true,
+    };
+  }
+
+  function sincronizarEtiquetas() {
+    const p = paramsActuales();
+    document.getElementById("val-semilla").textContent = p.semilla;
+    document.getElementById("val-iter").textContent = p.iteraciones;
+    document.getElementById("val-escala").textContent = p.escala.toFixed(2);
+    document.getElementById("val-cx").textContent = p.centro_x.toFixed(2);
+    document.getElementById("val-cy").textContent = p.centro_y.toFixed(2);
+    document.getElementById("hud-sem").textContent = p.semilla;
+  }
+
+  async function cargarFractal() {
+    sincizarEtiquetas();
+    const p = paramsActuales();
+    const qs = new URLSearchParams(p).toString();
+    const res = await fetch("/api/parte-9/fractal/generar?" + qs);
+    const data = await res.json();
+
+    estado.grid = data.grid;
+    estado.campo = data.campo_fractal;
+    estado.ancho = data.ancho;
+    estado.alto = data.alto;
+    estado.mx = data.inicio.x;
+    estado.my = data.inicio.y;
+    estado.movimientos = 0;
+    estado.recolectados = 0;
+    estado.totales = data.infotrones_totales;
+    estado.victoria = false;
+
+    actualizarHUD("ACTIVO");
+    document.getElementById("estado-msg").textContent =
+      `Fractal ${data.modo.toUpperCase()} listo — ${data.infotrones_totales} infotrones.`;
+    dibujar();
+  }
+
+  function actualizarHUD(textoEstado) {
+    document.getElementById("hud-info").textContent = `${estado.recolectados} / ${estado.totales}`;
+    document.getElementById("hud-mov").textContent = estado.movimientos;
+    if (textoEstado) document.getElementById("hud-estado").textContent = textoEstado;
+  }
+
+  function aplicarGravedadSimple() {
+    for (let y = estado.alto - 2; y >= 1; y--) {
+      for (let x = 1; x < estado.ancho - 1; x++) {
+        const c = estado.grid[y][x];
+        if (c === 2 || c === 3) {
+          if (estado.grid[y + 1][x] === 0 && !(x === estado.mx && y + 1 === estado.my)) {
+            estado.grid[y + 1][x] = c;
+            estado.grid[y][x] = 0;
+          }
+        }
+      }
+    }
+  }
+
+  function moverMurphy(dx, dy) {
+    if (estado.victoria) return;
+    const nx = estado.mx + dx;
+    const ny = estado.my + dy;
+    if (ny < 0 || ny >= estado.alto || nx < 0 || nx >= estado.ancho) return;
+
+    const destino = estado.grid[ny][nx];
+    if (destino === 4 || destino === 7) {
+      document.getElementById("estado-msg").textContent = "Bloqueado por estructura metálica.";
+      return;
+    }
+
+    // Empujar zonk horizontalmente si hay espacio vacío
+    if (destino === 2 && dy === 0) {
+      const ex = nx + dx;
+      if (ex > 0 && ex < estado.ancho - 1 && estado.grid[ny][ex] === 0) {
+        estado.grid[ny][ex] = 2;
+        estado.grid[ny][nx] = 0;
+      } else {
+        return;
+      }
+    } else if (destino === 2) {
+      return;
+    }
+
+    if (destino === 3) {
+      estado.recolectados += 1;
+      document.getElementById("estado-msg").textContent =
+        `¡Infotron recolectado! (${estado.recolectados}/${estado.totales})`;
+    }
+
+    if (destino === 5) {
+      estado.victoria = true;
+      actualizarHUD("COMPLETADO");
+      document.getElementById("estado-msg").textContent =
+        "¡Salida alcanzada en nivel fractal!";
+    }
+
+    estado.grid[estado.my][estado.mx] = 0;
+    estado.mx = nx;
+    estado.my = ny;
+    estado.grid[estado.my][estado.mx] = 8;
+    estado.movimientos += 1;
+
+    aplicarGravedadSimple();
+    actualizarHUD(estado.victoria ? "COMPLETADO" : "ACTIVO");
+    dibujar();
+  }
+
+  function dibujar() {
+    const pal = PALETAS[estado.paleta] || PALETAS.clasico;
+    const cw = canvas.width / Math.max(1, estado.ancho);
+    const ch = canvas.height / Math.max(1, estado.alto);
+
+    ctx.fillStyle = pal.fondo;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    for (let y = 0; y < estado.alto; y++) {
+      for (let x = 0; x < estado.ancho; x++) {
+        const px = x * cw;
+        const py = y * ch;
+        const celda = estado.grid[y][x];
+
+        if (estado.verCampo && estado.campo[y]) {
+          const v = estado.campo[y][x] || 0;
+          const lum = Math.floor(v * 190);
+          ctx.fillStyle = `rgb(${Math.floor(lum * 0.45)}, ${Math.floor(lum * 0.75)}, ${lum})`;
+          ctx.fillRect(px, py, cw + 0.5, ch + 0.5);
+        }
+
+        if (celda === 1) {
+          ctx.fillStyle = pal.base;
+          ctx.fillRect(px + 2, py + 2, cw - 4, ch - 4);
+        } else if (celda === 4) {
+          ctx.fillStyle = pal.pared;
+          ctx.fillRect(px + 1, py + 1, cw - 2, ch - 2);
+        } else if (celda === 7) {
+          ctx.fillStyle = pal.port;
+          ctx.fillRect(px + 3, py + 3, cw - 6, ch - 6);
+        } else if (celda === 2) {
+          ctx.fillStyle = pal.zonk;
+          ctx.beginPath();
+          ctx.arc(px + cw / 2, py + ch / 2, Math.min(cw, ch) * 0.36, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (celda === 3) {
+          ctx.fillStyle = pal.infotron;
+          ctx.beginPath();
+          ctx.moveTo(px + cw / 2, py + 4);
+          ctx.lineTo(px + cw - 4, py + ch / 2);
+          ctx.lineTo(px + cw / 2, py + ch - 4);
+          ctx.lineTo(px + 4, py + ch / 2);
+          ctx.closePath();
+          ctx.fill();
+        } else if (celda === 5) {
+          ctx.fillStyle = pal.salida;
+          ctx.fillRect(px + 3, py + 3, cw - 6, ch - 6);
+        } else if (celda === 6) {
+          ctx.fillStyle = pal.tijera;
+          ctx.beginPath();
+          ctx.arc(px + cw / 2, py + ch / 2, Math.min(cw, ch) * 0.32, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (celda === 8) {
+          ctx.fillStyle = pal.murphy;
+          ctx.beginPath();
+          ctx.arc(px + cw / 2, py + ch / 2, Math.min(cw, ch) * 0.40, 0.25 * Math.PI, 1.75 * Math.PI);
+          ctx.lineTo(px + cw / 2, py + ch / 2);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  document.getElementById("sel-preset").addEventListener("change", (e) => {
+    const pr = PRESETS[e.target.value];
+    if (!pr) return;
+    document.getElementById("sel-modo").value = pr.modo;
+    document.getElementById("inp-semilla").value = pr.semilla;
+    document.getElementById("rng-iter").value = pr.iteraciones;
+    document.getElementById("rng-escala").value = pr.escala;
+    document.getElementById("rng-cx").value = pr.centro_x;
+    document.getElementById("rng-cy").value = pr.centro_y;
+    document.getElementById("sel-simetria").value = pr.simetria;
+    cargarFractal();
+  });
+
+  document.getElementById("sel-paleta").addEventListener("change", (e) => {
+    estado.paleta = e.target.value;
+    dibujar();
+  });
+
+  document.getElementById("btn-regenerar").addEventListener("click", cargarFractal);
+  document.getElementById("btn-semilla-rnd").addEventListener("click", () => {
+    document.getElementById("inp-semilla").value = Math.floor(Math.random() * 90000) + 100;
+    cargarFractal();
+  });
+  document.getElementById("btn-reiniciar-pos").addEventListener("click", cargarFractal);
+  document.getElementById("btn-toggle-campo").addEventListener("click", () => {
+    estado.verCampo = !estado.verCampo;
+    dibujar();
+  });
+
+  for (const id of ["sel-modo", "inp-semilla", "rng-iter", "rng-escala", "rng-cx", "rng-cy", "sel-simetria"]) {
+    document.getElementById(id).addEventListener("input", sincronizarEtiquetas);
+    document.getElementById(id).addEventListener("change", cargarFractal);
+  }
+
+  document.getElementById("btn-arriba").addEventListener("click", () => moverMurphy(0, -1));
+  document.getElementById("btn-abajo").addEventListener("click", () => moverMurphy(0, 1));
+  document.getElementById("btn-izq").addEventListener("click", () => moverMurphy(-1, 0));
+  document.getElementById("btn-der").addEventListener("click", () => moverMurphy(1, 0));
+
+  window.addEventListener("keydown", (e) => {
+    if (["ArrowUp", "KeyW"].includes(e.code)) { e.preventDefault(); moverMurphy(0, -1); }
+    else if (["ArrowDown", "KeyS"].includes(e.code)) { e.preventDefault(); moverMurphy(0, 1); }
+    else if (["ArrowLeft", "KeyA"].includes(e.code)) { e.preventDefault(); moverMurphy(-1, 0); }
+    else if (["ArrowRight", "KeyD"].includes(e.code)) { e.preventDefault(); moverMurphy(1, 0); }
+    else if (e.code === "KeyR") { cargarFractal(); }
+  });
+
+  cargarFractal();
+})();
+</script>
+</body>
+</html>
+""".replace("__PALETAS_JSON__", json.dumps(FRACTAL_PALETAS)).replace("__PRESETS_JSON__", json.dumps(FRACTAL_PRESETS))
+
+
+@app.route("/api/parte-9/fractal/generar", methods=["GET"])
+def api_parte_9_fractal_generar():
+    preset_id = request.args.get("preset", "").strip()
+    base = dict(FRACTAL_PRESETS.get(preset_id, FRACTAL_PRESETS["mandelbrot_laberinto"]))
+
+    data = generar_mapa_fractal(
+        ancho=request.args.get("ancho", 32, type=int),
+        alto=request.args.get("alto", 20, type=int),
+        modo=request.args.get("modo", base["modo"], type=str),
+        semilla=request.args.get("semilla", base["semilla"], type=int),
+        iteraciones=request.args.get("iteraciones", base["iteraciones"], type=int),
+        escala=request.args.get("escala", base["escala"], type=float),
+        centro_x=request.args.get("centro_x", base["centro_x"], type=float),
+        centro_y=request.args.get("centro_y", base["centro_y"], type=float),
+        julia_cr=request.args.get("julia_cr", base.get("julia_cr", -0.7269), type=float),
+        julia_ci=request.args.get("julia_ci", base.get("julia_ci", 0.1889), type=float),
+        densidad_zonks=request.args.get("densidad_zonks", base["densidad_zonks"], type=float),
+        densidad_infotrones=request.args.get("densidad_infotrones", base["densidad_infotrones"], type=float),
+        densidad_tijeras=request.args.get("densidad_tijeras", base["densidad_tijeras"], type=float),
+        simetria=request.args.get("simetria", base["simetria"], type=str),
+        suavizado=request.args.get("suavizado", "true").lower() in ("1", "true", "yes", "si"),
+    )
+    return jsonify(data)
+
+
+@app.route("/api/parte-9/fractal/presets", methods=["GET"])
+def api_parte_9_fractal_presets():
+    return jsonify({
+        "motor": MOTOR_FRACTAL_NOMBRE,
+        "parte": PARTE_NOVENA,
+        "presets": FRACTAL_PRESETS,
+        "paletas": FRACTAL_PALETAS,
+    })
+
+
+@app.route("/juego/fractal", methods=["GET"])
+def ruta_parte_9_motor_fractal():
+    return Response(HTML_MOTOR_FRACTAL, mimetype="text/html")
 
 if __name__ == "__main__":
     puerto_arranque = parsear_entero_seguro(
